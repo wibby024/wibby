@@ -740,26 +740,6 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const partnerName = resolvePartnerName(partner);
   const partnerUid = partner?.uid || partner?.id;
 
-  // Initialize E2EE and establish ECDH session with partner
-  useEffect(() => {
-    if (!user) return;
-    let mounted = true;
-    (async () => {
-      try {
-        const token = await user.getIdToken();
-        await e2eeService.init(user.uid, token);
-        if (partnerUid && mounted) {
-          await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
-        }
-      } catch (err) {
-        console.error('Failed to init E2EE session:', err);
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, [user, partnerUid, partner?.e2eePublicKey]);
-
   const decryptMessage = useCallback(async (msg: Message): Promise<Message> => {
     if (!msg.e2ee || !msg.e2ee.ciphertext || !msg.e2ee.iv) return msg;
     const targetUid = partnerUid;
@@ -795,8 +775,46 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     return msg;
   }, [partnerUid]);
 
+  // Initialize E2EE and establish ECDH session with partner
+  useEffect(() => {
+    if (!user) return;
+    let mounted = true;
+    (async () => {
+      try {
+        const token = await user.getIdToken();
+        await e2eeService.init(user.uid, token);
+        if (partnerUid && mounted) {
+          await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
+          // Decrypt any loaded messages that were fetched before session was established
+          setMessages(prev => {
+            const hasEncrypted = prev.some(m => m.e2ee?.ciphertext && (!m.text || m.text.startsWith('wibby:e2ee:')));
+            if (!hasEncrypted) return prev;
+            Promise.all(prev.map(m => decryptMessage(m))).then(decrypted => {
+              if (mounted) setMessages(decrypted);
+            });
+            return prev;
+          });
+        }
+      } catch (err) {
+        console.error('Failed to init E2EE session:', err);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [user, partnerUid, partner?.e2eePublicKey, decryptMessage]);
+
   // Sequential send queue to prevent 1->3->2 race conditions on the network layer
   const sendQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  // O(1) indexed lookup map for instant reply-to message retrieval
+  const messageMap = useMemo(() => {
+    const map = new Map<string, Message>();
+    for (const m of messages) {
+      if (m._id) map.set(m._id, m);
+    }
+    return map;
+  }, [messages]);
 
   const sortedMessages = useMemo(() => {
     return [...messages].sort((a, b) => {
@@ -1444,23 +1462,38 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   }, [socket, conversationId]);
 
   // Active Live Location GPS Watcher for sender
-  useEffect(() => {
-    if (!socket || !user || !conversationId) return;
+  const activeLiveMsgIdsKey = useMemo(() => {
+    if (!user) return '';
+    return messages
+      .filter(
+        m => m.senderId === user.uid && 
+             m.location?.isLive && 
+             (!m.location.liveUntil || new Date(m.location.liveUntil) > new Date()) && 
+             !m.location.stoppedAt
+      )
+      .map(m => m._id)
+      .sort()
+      .join(',');
+  }, [messages, user]);
 
-    const activeLiveMsgs = messages.filter(
-      m => m.senderId === user.uid && 
+  const activeLiveMsgsRef = useRef<Message[]>([]);
+  useEffect(() => {
+    activeLiveMsgsRef.current = messages.filter(
+      m => m.senderId === user?.uid && 
            m.location?.isLive && 
            (!m.location.liveUntil || new Date(m.location.liveUntil) > new Date()) && 
            !m.location.stoppedAt
     );
+  }, [messages, user?.uid]);
 
-    if (activeLiveMsgs.length === 0) return;
+  useEffect(() => {
+    if (!socket || !user || !conversationId || !activeLiveMsgIdsKey) return;
     if (!('geolocation' in navigator)) return;
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         const { latitude, longitude, accuracy, speed, heading } = pos.coords;
-        activeLiveMsgs.forEach(msg => {
+        activeLiveMsgsRef.current.forEach(msg => {
           socket.emit('location:live_update', {
             conversationId,
             messageId: msg._id,
@@ -1481,7 +1514,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     return () => {
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [messages, socket, user, conversationId]);
+  }, [activeLiveMsgIdsKey, socket, user?.uid, conversationId]);
 
   const handleStopLiveLocation = async (messageId: string) => {
     try {
@@ -2519,14 +2552,14 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                           >
                             <span className="reply-sender">
                               {(() => {
-                                const target = messages.find(m => m._id === msg.replyToMessageId);
+                                const target = msg.replyToMessageId ? messageMap.get(msg.replyToMessageId) : undefined;
                                 if (!target) return 'Original message';
                                 return target.senderId === user?.uid ? 'You' : (partnerName || 'Them');
                               })()}
                             </span>
                             <span className="reply-text">
                               {(() => {
-                                const target = messages.find(m => m._id === msg.replyToMessageId);
+                                const target = msg.replyToMessageId ? messageMap.get(msg.replyToMessageId) : undefined;
                                 return getMediaReplySnippet(target);
                               })()}
                             </span>
@@ -2583,7 +2616,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                   <IncomingMessage 
                     msg={msg} 
                     onVisible={handleMessageVisible} 
-                    replyToMessage={messages.find(m => m._id === msg.replyToMessageId)}
+                    replyToMessage={msg.replyToMessageId ? messageMap.get(msg.replyToMessageId) : undefined}
                     renderReactions={renderReactions}
                     onNavigateToReply={handleNavigateToReply}
                     partnerName={partnerName}

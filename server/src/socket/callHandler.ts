@@ -627,15 +627,114 @@ export function registerCallHandlers(
     }
   });
 
-  // 9b. Verify Active Call Liveness (Req 04: client reconnect check)
-  socket.on('call:verify-active', async (data: { callId: string }) => {
+  // 9b. Verify Active Call Liveness & Restore Transport Session on Reconnect
+  socket.on('call:verify-active', async (data: { callId: string; sessionId?: string }) => {
     try {
       if (!data?.callId) return;
-      const session = activeCalls.get(data.callId);
+      let session = activeCalls.get(data.callId);
+
+      // If not in memory (e.g. server restart during call), check MongoDB
+      if (!session) {
+        const db = getDb();
+        const now = new Date();
+        const dbCall = await db.collection('calls').findOne({
+          callId: data.callId,
+          status: { $in: ['connected', 'reconnecting'] },
+          $and: [
+            { $or: [{ callerId: uid }, { calleeId: uid }] },
+            { $or: [{ reconnectUntil: null }, { reconnectUntil: { $gt: now } }] }
+          ]
+        });
+
+        if (dbCall) {
+          session = {
+            callId: dbCall.callId,
+            conversationId: dbCall.conversationId.toString(),
+            callerId: dbCall.callerId,
+            calleeId: dbCall.calleeId,
+            callType: dbCall.callType || 'voice',
+            callerSessionId: dbCall.callerSessionId || '',
+            calleeSessionId: dbCall.calleeSessionId || '',
+            startedAt: dbCall.startedAt,
+            connectedAt: dbCall.connectedAt,
+            status: 'connected',
+            reconnectUntil: null
+          };
+          activeCalls.set(dbCall.callId, session);
+          userActiveCall.set(dbCall.callerId, dbCall.callId);
+          userActiveCall.set(dbCall.calleeId, dbCall.callId);
+        }
+      }
+
       if (!session || (session.status as string) === 'ended') {
         console.log(`[WIBBY CALL] call:verify-active: call ${data.callId} is no longer active. Notifying user ${uid}`);
-        socket.emit('call:ended', { callId: data.callId, reason: 'Call already ended or expired' });
+        return socket.emit('call:ended', { callId: data.callId, reason: 'Call already ended or expired' });
       }
+
+      // Check user authorization for this call
+      if (session.callerId !== uid && session.calleeId !== uid) {
+        return socket.emit('call:ended', { callId: data.callId, reason: 'Unauthorized for call' });
+      }
+
+      // Cancel any pending recovery timeout for this call session
+      if (session.recoveryTimeout) {
+        clearTimeout(session.recoveryTimeout);
+        session.recoveryTimeout = null;
+        console.log(`[WIBBY CALL] Cleared recovery timeout for call ${session.callId} on socket verification`);
+      }
+
+      // Update socket ID and transport session ID for the reconnecting user
+      if (session.callerId === uid) {
+        session.callerSocketId = socket.id;
+        if (data.sessionId) session.callerSessionId = data.sessionId;
+      } else {
+        session.calleeSocketId = socket.id;
+        if (data.sessionId) session.calleeSessionId = data.sessionId;
+      }
+
+      session.status = 'connected';
+      session.reconnectUntil = null;
+
+      // Update call in DB
+      try {
+        const db = getDb();
+        await db.collection('calls').updateOne(
+          { callId: session.callId },
+          {
+            $set: {
+              status: 'connected',
+              reconnectUntil: null,
+              callerSessionId: session.callerSessionId,
+              calleeSessionId: session.calleeSessionId
+            }
+          }
+        );
+      } catch (dbErr) {
+        console.warn('[WIBBY CALL] Error updating connected status in DB during verify-active:', dbErr);
+      }
+
+      // Ensure socket is joined to user room
+      socket.join(`user:${uid}`);
+      if (session.conversationId) {
+        socket.join(`conversation:${session.conversationId}`);
+      }
+
+      const partnerId = session.callerId === uid ? session.calleeId : session.callerId;
+      console.log(`[WIBBY CALL] Call ${session.callId} confirmed active and signaling restored for user ${uid}. Partner: ${partnerId}`);
+
+      // Notify the partner that user's signaling connection is active and stable
+      io.to(`user:${partnerId}`).emit('call:peer-resumed', {
+        callId: session.callId,
+        userId: uid
+      });
+
+      // Acknowledge back to reconnecting socket
+      socket.emit('call:verified-active', {
+        callId: session.callId,
+        status: 'connected',
+        callType: session.callType,
+        isCaller: session.callerId === uid
+      });
     } catch (err) {
       console.error('[WIBBY CALL] Error in call:verify-active:', err);
     }

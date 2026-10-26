@@ -42,17 +42,23 @@ export async function connectToDatabase(): Promise<{ client: MongoClient; db: Db
       db.collection('messages').createIndex({ conversationId: 1, seq: -1 }, { sparse: true }),
       db.collection('messages').createIndex({ conversationId: 1, createdAt: -1 }),
       db.collection('messages').createIndex({ conversationId: 1, createdAt: 1 }),
+      db.collection('messages').createIndex({ conversationId: 1, _id: -1 }),
+      db.collection('messages').createIndex({ conversationId: 1, seq: -1, _id: -1 }),
       db.collection('messages').createIndex({ senderId: 1 }),
       db.collection('messages').createIndex({ conversationId: 1, isPinned: 1 }),
       db.collection('messages').createIndex({ conversationId: 1, isStarred: 1 }),
       db.collection('messages').createIndex({ clientMessageId: 1 }, { sparse: true }),
 
-      // Calls collection (Phase 8/9 Audio & Video)
+      // Calls collection (Audio & Video Reliability)
       db.collection('calls').createIndex({ callId: 1 }, { unique: true }),
       db.collection('calls').createIndex({ conversationId: 1, startedAt: -1 }),
       db.collection('calls').createIndex({ callerId: 1 }),
+      db.collection('calls').createIndex({ calleeId: 1 }),
       db.collection('calls').createIndex({ receiverId: 1 }),
       db.collection('calls').createIndex({ status: 1 }),
+      db.collection('calls').createIndex({ callerId: 1, status: 1 }),
+      db.collection('calls').createIndex({ calleeId: 1, status: 1 }),
+      db.collection('calls').createIndex({ status: 1, reconnectUntil: 1 }),
 
       // Stories collection (Phase 7)
       db.collection('stories').createIndex({ conversationId: 1, createdAt: -1 }),

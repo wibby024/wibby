@@ -155,6 +155,30 @@ export class RTCService {
   private remoteVideoTrack: MediaStreamTrack | null = null;
   private isCameraOff = false;
   private isCameraUnavailable = false;
+  private isRemoteCameraOff = false;
+  private isPolitePeer = false;
+  private lastStatsLogTimestamp = 0;
+  private lastIceRestartTimestamp = 0;
+  private diagnosticRingBuffer: Array<{ timestamp: number; trigger: string; data: any }> = [];
+
+  setIsPolitePeer(isPolite: boolean): void {
+    this.isPolitePeer = isPolite;
+  }
+
+  setIsRemoteCameraOff(off: boolean): void {
+    this.isRemoteCameraOff = off;
+  }
+
+  recordDiagnostic(trigger: string, data: any): void {
+    this.diagnosticRingBuffer.push({ timestamp: Date.now(), trigger, data });
+    if (this.diagnosticRingBuffer.length > 50) {
+      this.diagnosticRingBuffer.shift();
+    }
+  }
+
+  getDiagnostics(): Array<{ timestamp: number; trigger: string; data: any }> {
+    return [...this.diagnosticRingBuffer];
+  }
 
   // Phase 10: Screen Sharing State
   private screenStream: MediaStream | null = null;
@@ -1595,11 +1619,17 @@ export class RTCService {
   }
 
   /**
-   * Attempt non-competing ICE restart
+   * Attempt non-competing ICE restart with backoff protection
    */
   private async attemptIceRestart() {
     if (this.isRestartingIce || !this.peerConnection) return;
+    const now = Date.now();
+    if (this.lastIceRestartTimestamp && now - this.lastIceRestartTimestamp < 12000) {
+      console.warn(`[WIBBY WEBRTC][${this.pcId}] ICE restart throttled (${now - this.lastIceRestartTimestamp}ms since last attempt)`);
+      return;
+    }
     this.isRestartingIce = true;
+    this.lastIceRestartTimestamp = now;
     console.log(`[WIBBY WEBRTC][${this.pcId}] Initiating ICE restart negotiation...`);
 
     try {
@@ -1844,14 +1874,38 @@ export class RTCService {
   }
 
   /**
-   * Set Remote Description & flush queued ICE candidates
+   * Set Remote Description & flush queued ICE candidates with glare/collision resilience
    */
   async setRemoteDescription(sdp: RTCSessionDescriptionInit): Promise<void> {
     if (!this.peerConnection) {
       throw new Error('RTCPeerConnection not initialized');
     }
 
-    console.log('[WIBBY WEBRTC] Setting remote description type:', sdp.type);
+    const signalingState = this.peerConnection.signalingState;
+    console.log('[WIBBY WEBRTC] Setting remote description type:', sdp.type, 'signalingState:', signalingState);
+
+    // Polite Peer & Glare Protection
+    if (sdp.type === 'offer') {
+      if (signalingState !== 'stable') {
+        if (this.isPolitePeer) {
+          console.warn('[WIBBY WEBRTC] Offer collision detected (glare). Polite peer rolling back local offer...');
+          try {
+            await this.peerConnection.setLocalDescription({ type: 'rollback' });
+          } catch (rollbackErr) {
+            console.warn('[WIBBY WEBRTC] Local offer rollback failed or unsupported, proceeding:', rollbackErr);
+          }
+        } else {
+          console.warn('[WIBBY WEBRTC] Offer collision detected (glare). Impolite peer safely ignoring colliding offer.');
+          return;
+        }
+      }
+    } else if (sdp.type === 'answer') {
+      if (signalingState === 'stable') {
+        console.warn('[WIBBY WEBRTC] Redundant answer received while signalingState is already stable. Safely ignoring.');
+        return;
+      }
+    }
+
     await this.peerConnection.setRemoteDescription(new RTCSessionDescription(sdp));
     this.remoteDescriptionSet = true;
 
@@ -3391,9 +3445,16 @@ export class RTCService {
         this.lastAudioLevelFromStats = inAudioLevel;
 
         // Autonomous Frozen-Video Recovery Watchdog (Requirement #3 / #11)
-        if (this.callType === 'video' && this.remoteVideoStream) {
+        // Guard against false positives: Skip if tab is backgrounded (browser throttles video rendering) or remote camera is disabled
+        const isTabVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+        if (
+          this.callType === 'video' && 
+          this.remoteVideoStream && 
+          isTabVisible && 
+          !this.isRemoteCameraOff
+        ) {
           const videoEl = this.remoteVideoElement || (this.remoteVideoElements.size > 0 ? this.remoteVideoElements.values().next().value : null);
-          const liveVideoTrack = this.remoteVideoStream.getVideoTracks().find(t => t.readyState === 'live');
+          const liveVideoTrack = this.remoteVideoStream.getVideoTracks().find(t => t.readyState === 'live' && t.enabled && !t.muted);
 
           if (videoEl && liveVideoTrack) {
             // Guarantee srcObject is bound to remote stream and not stalled
@@ -3411,25 +3472,32 @@ export class RTCService {
             if (this.lastRemoteVideoCurrentTime >= 0 && Math.abs(curTime - this.lastRemoteVideoCurrentTime) < 0.001) {
               const stalledDurationMs = nowTs - this.lastRemoteVideoProgressTimestamp;
 
-              // Tier 1 (2.5s stall): Nudge HTMLVideoElement.play() in case browser suspended playback
-              if (stalledDurationMs >= 2500 && (nowTs - this.lastWatchdogRecoveryTimestamp) >= 3000) {
+              // Tier 1 (3.0s stall): Nudge HTMLVideoElement.play() in case browser suspended playback
+              if (stalledDurationMs >= 3000 && (nowTs - this.lastWatchdogRecoveryTimestamp) >= 3000) {
                 console.warn(`[WIBBY WEBRTC WATCHDOG] Remote video playback stalled at ${curTime.toFixed(2)}s for ${stalledDurationMs}ms. Kicking video play().`);
                 videoEl.play().catch(() => {});
                 this.lastWatchdogRecoveryTimestamp = nowTs;
               }
 
-              // Tier 2 (5.0s stall): Full pipeline recovery + request IDR keyframe from sender
-              if (stalledDurationMs >= 5000 && (nowTs - this.lastWatchdogRecoveryTimestamp) >= 5000) {
+              // Tier 2 (6.0s stall): Full pipeline recovery + request IDR keyframe from sender
+              if (stalledDurationMs >= 6000 && (nowTs - this.lastWatchdogRecoveryTimestamp) >= 5000) {
                 console.warn(`[WIBBY WEBRTC WATCHDOG] Remote video stalled for ${stalledDurationMs}ms. Triggering recoverVideoPlayback() & keyframe request.`);
                 this.recoverVideoPlayback();
                 this.sendKeyframe();
                 this.lastWatchdogRecoveryTimestamp = nowTs;
               }
 
-              // Tier 3 (8.0s stall): Transport stall. Trigger ICE restart
-              if (stalledDurationMs >= 8000 && (nowTs - this.lastWatchdogRecoveryTimestamp) >= 8000) {
-                console.error(`[WIBBY WEBRTC WATCHDOG] Remote video frozen for ${stalledDurationMs}ms. Triggering attemptIceRestart().`);
-                this.attemptIceRestart();
+              // Tier 3 (10.0s stall): Transport stall check.
+              // CRITICAL: NEVER trigger an ICE restart if the transport is connected and healthy!
+              if (stalledDurationMs >= 10000 && (nowTs - this.lastWatchdogRecoveryTimestamp) >= 10000) {
+                const iceState = this.peerConnection?.iceConnectionState;
+                if (iceState === 'disconnected' || iceState === 'failed') {
+                  console.error(`[WIBBY WEBRTC WATCHDOG] Remote video frozen for ${stalledDurationMs}ms and transport state is ${iceState}. Triggering attemptIceRestart().`);
+                  this.attemptIceRestart();
+                } else {
+                  console.warn(`[WIBBY WEBRTC WATCHDOG] Remote video playback stalled for ${stalledDurationMs}ms but transport is healthy (${iceState}). Requesting keyframe refresh.`);
+                  this.sendKeyframe();
+                }
                 this.lastWatchdogRecoveryTimestamp = nowTs;
               }
             } else {
@@ -3439,10 +3507,13 @@ export class RTCService {
           }
         }
 
-        // Log 1s stats sample for developer forensic analysis (Section 16)
-        console.log(
-          `[WIBBY RTP STATS][1s] Capture: ${this.currentCaptureWidth}x${this.currentCaptureHeight}@${this.currentCaptureFps}fps | Send: ${sendWidth}x${sendHeight}@${sendFps}fps (${Math.round(sendBitrateMbps * 1000)} kbps, codec: ${this.activeNegotiatedVideoCodec || 'H264/VP8'}, limit: ${qualityLimitationReason}) | Recv: ${receiveWidth}x${receiveHeight}@${receiveFps}fps (${Math.round(receiveBitrateMbps * 1000)} kbps, loss: ${(videoPacketLossRate * 100).toFixed(1)}%) | RTT: ${rtt}ms | Adaptation: ${this.currentNetworkAdaptationState}`
-        );
+        // Throttle verbose RTP stats sample logging to 10 seconds to eliminate main thread lag
+        if (!this.lastStatsLogTimestamp || (now - this.lastStatsLogTimestamp >= 10000)) {
+          this.lastStatsLogTimestamp = now;
+          console.log(
+            `[WIBBY RTP STATS] Capture: ${this.currentCaptureWidth}x${this.currentCaptureHeight}@${this.currentCaptureFps}fps | Send: ${sendWidth}x${sendHeight}@${sendFps}fps (${Math.round(sendBitrateMbps * 1000)} kbps, codec: ${this.activeNegotiatedVideoCodec || 'H264/VP8'}) | Recv: ${receiveWidth}x${receiveHeight}@${receiveFps}fps (${Math.round(receiveBitrateMbps * 1000)} kbps, loss: ${(videoPacketLossRate * 100).toFixed(1)}%) | RTT: ${rtt}ms`
+          );
+        }
       } catch (e) {
         // Silently ignore stats reading errors
       }

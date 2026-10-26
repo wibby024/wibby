@@ -308,12 +308,10 @@ function WibbyAppWrapper() {
       }
     } catch (err) {
       console.error(err);
-      if (isPaired === null) {
-        setIsPaired(false);
-      }
+      setIsPaired(prev => prev === null ? false : prev);
       setConversationId(null);
     }
-  }, [user, isPaired]);
+  }, [user]);
 
   useEffect(() => {
     if (user) {

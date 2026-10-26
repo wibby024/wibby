@@ -25,8 +25,25 @@ export interface UploadMediaHandle {
   abort: () => void;
 }
 
+const MAX_BLOB_CACHE_SIZE = 60;
 const blobUrlCache = new Map<string, string>();
 const inFlightPromises = new Map<string, Promise<string>>();
+
+function setCachedBlobUrl(key: string, url: string) {
+  if (blobUrlCache.size >= MAX_BLOB_CACHE_SIZE) {
+    const oldestKey = blobUrlCache.keys().next().value;
+    if (oldestKey) {
+      const oldUrl = blobUrlCache.get(oldestKey);
+      if (oldUrl) {
+        try {
+          URL.revokeObjectURL(oldUrl);
+        } catch {}
+      }
+      blobUrlCache.delete(oldestKey);
+    }
+  }
+  blobUrlCache.set(key, url);
+}
 
 /**
  * Resolves the active backend API URL based on environment or current window location.
@@ -274,7 +291,7 @@ export async function getAuthenticatedMediaBlobUrl(_conversationId: string, medi
 
       const blob = await response.blob();
       const blobUrl = URL.createObjectURL(blob);
-      blobUrlCache.set(cacheKey, blobUrl);
+      setCachedBlobUrl(cacheKey, blobUrl);
       return blobUrl;
     } finally {
       inFlightPromises.delete(cacheKey);

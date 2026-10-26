@@ -237,6 +237,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const errorTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noAnswerTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const iceRecoveryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isStartingCallRef = useRef(false);
   const inviteCountRef = useRef<Record<string, number>>({});
   const callRecoverableReceivedRef = useRef(false);
@@ -398,6 +399,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       clearTimeout(resetTimeoutRef.current);
       resetTimeoutRef.current = null;
     }
+    if (iceRecoveryTimeoutRef.current) {
+      clearTimeout(iceRecoveryTimeoutRef.current);
+      iceRecoveryTimeoutRef.current = null;
+    }
     clearTimer();
     clearNoAnswerTimeout();
     ringtoneService.stop();
@@ -470,6 +475,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const handleConnectionStateChange = useCallback((state: RTCPeerConnectionState) => {
     console.log('[WIBBY CALL] WebRTC peerConnection state:', state);
     if (state === 'connected') {
+      if (iceRecoveryTimeoutRef.current) {
+        clearTimeout(iceRecoveryTimeoutRef.current);
+        iceRecoveryTimeoutRef.current = null;
+      }
       setCallState('CONNECTED');
       setReconnectStatusMessage(null);
     } else if (state === 'disconnected') {
@@ -477,9 +486,24 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       setCallState('RECONNECTING');
       setReconnectStatusMessage('Connection lost / Reconnecting...');
     } else if (state === 'failed') {
-      setCallState('FAILED');
-      showTransientError('Call connection failed. Please try again.', 4000);
-      resetCallState(2500);
+      console.warn('[WIBBY CALL] WebRTC peerConnection failed; allowing 12s recovery window before termination');
+      setCallState('RECONNECTING');
+      setReconnectStatusMessage('Reconnecting media...');
+      if (!iceRecoveryTimeoutRef.current) {
+        iceRecoveryTimeoutRef.current = setTimeout(() => {
+          if (rtcService.isConnected()) {
+            console.log('[WIBBY CALL] Media connection recovered during failure window');
+            setCallState('CONNECTED');
+            setReconnectStatusMessage(null);
+          } else {
+            console.error('[WIBBY CALL] Recovery window expired without reconnecting');
+            setCallState('FAILED');
+            showTransientError('Call connection failed. Please try again.', 4000);
+            resetCallState(2500);
+          }
+          iceRecoveryTimeoutRef.current = null;
+        }, 12000);
+      }
     } else if (state === 'closed') {
       setCallState('ENDED');
       resetCallState(1500);
@@ -489,15 +513,34 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
   const handleIceConnectionStateChange = useCallback((state: RTCIceConnectionState) => {
     console.log('[WIBBY CALL] WebRTC ICE connection state:', state);
     if (state === 'connected' || state === 'completed') {
+      if (iceRecoveryTimeoutRef.current) {
+        clearTimeout(iceRecoveryTimeoutRef.current);
+        iceRecoveryTimeoutRef.current = null;
+      }
       setCallState('CONNECTED');
       setReconnectStatusMessage(null);
     } else if (state === 'disconnected') {
       setCallState('RECONNECTING');
       setReconnectStatusMessage('Connection lost / Reconnecting...');
     } else if (state === 'failed') {
-      setCallState('FAILED');
-      showTransientError('Network connection lost during call.', 4000);
-      resetCallState(2500);
+      console.warn('[WIBBY CALL] ICE connection failed; allowing 12s recovery/restart window before termination');
+      setCallState('RECONNECTING');
+      setReconnectStatusMessage('Reconnecting media...');
+      if (!iceRecoveryTimeoutRef.current) {
+        iceRecoveryTimeoutRef.current = setTimeout(() => {
+          if (rtcService.isConnected()) {
+            console.log('[WIBBY CALL] Media connection recovered during ICE failure window');
+            setCallState('CONNECTED');
+            setReconnectStatusMessage(null);
+          } else {
+            console.error('[WIBBY CALL] ICE recovery window expired without reconnecting');
+            setCallState('FAILED');
+            showTransientError('Network connection lost during call.', 4000);
+            resetCallState(2500);
+          }
+          iceRecoveryTimeoutRef.current = null;
+        }, 12000);
+      }
     }
   }, [resetCallState, showTransientError]);
 
@@ -688,8 +731,12 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err: any) {
         console.error('[WIBBY CALL] Error handling offer:', err);
-        showTransientError('Failed to connect call media.', 4000, err);
-        resetCallState(2000);
+        if (wasConnected || rtcService.isConnected()) {
+          console.warn('[WIBBY CALL] Preserving active call despite offer handling error:', err);
+        } else {
+          showTransientError('Failed to connect call media.', 4000, err);
+          resetCallState(2000);
+        }
       }
     };
 
@@ -706,8 +753,12 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         }
       } catch (err: any) {
         console.error('[WIBBY CALL] Error setting remote description (answer):', err);
-        showTransientError('Failed to finalize media connection.', 4000, err);
-        resetCallState(2000);
+        if (callStateRef.current === 'CONNECTED' || rtcService.isConnected()) {
+          console.warn('[WIBBY CALL] Preserving active call despite answer handling error:', err);
+        } else {
+          showTransientError('Failed to finalize media connection.', 4000, err);
+          resetCallState(2000);
+        }
       }
     };
 
@@ -777,6 +828,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       console.log('[WIBBY CALL] Received call:camera-toggle:', data);
       if (activeCallRef.current?.callId !== data.callId) return;
       setIsRemoteCameraOff(data.isCameraOff);
+      rtcService.setIsRemoteCameraOff(data.isCameraOff);
       setActiveCall(prev => prev ? { ...prev, isRemoteCameraOff: data.isCameraOff } : null);
     };
 
@@ -846,6 +898,26 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    // 16. Verified active call response after socket reconnection
+    const handleCallVerifiedActive = (data: { callId: string; status: string }) => {
+      console.log('[WIBBY CALL] Call verified active by server:', data);
+      if (activeCallRef.current?.callId !== data.callId) return;
+      setReconnectStatusMessage(null);
+      if (rtcService.isConnected() || data.status === 'connected') {
+        setCallState('CONNECTED');
+      }
+    };
+
+    // 17. Partner resumed active socket connection
+    const handleCallPeerResumed = (data: { callId: string }) => {
+      console.log('[WIBBY CALL] Partner resumed active call connection:', data);
+      if (activeCallRef.current?.callId !== data.callId) return;
+      setReconnectStatusMessage(null);
+      if (rtcService.isConnected()) {
+        setCallState('CONNECTED');
+      }
+    };
+
     socket.on('call:invite', handleCallInvite);
     socket.on('call:ringing', handleCallRinging);
     socket.on('call:accepted', handleCallAccepted);
@@ -862,6 +934,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     socket.on('call:session-superseded', handleSessionSuperseded);
     socket.on('call:screenshare-toggle', handleRemoteScreenShareToggle);
     socket.on('call:keyframe-request', handleKeyframeRequest);
+    socket.on('call:verified-active', handleCallVerifiedActive);
+    socket.on('call:peer-resumed', handleCallPeerResumed);
 
     return () => {
       socket.off('call:invite', handleCallInvite);
@@ -880,6 +954,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       socket.off('call:session-superseded', handleSessionSuperseded);
       socket.off('call:screenshare-toggle', handleRemoteScreenShareToggle);
       socket.off('call:keyframe-request', handleKeyframeRequest);
+      socket.off('call:verified-active', handleCallVerifiedActive);
+      socket.off('call:peer-resumed', handleCallPeerResumed);
     };
   }, [socket, resetCallState, clearError, showTransientError, clearTimer]);
 
@@ -989,7 +1065,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         } : prev);
       }
 
-      // 2. Initialize PeerConnection
+      // 2. Initialize PeerConnection (Caller is impolite peer)
+      rtcService.setIsPolitePeer(false);
       rtcService.initPeerConnection(
         callId,
         stream,
@@ -1064,7 +1141,8 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       // 1. Acquire local media upon acceptance
       const { stream, cameraUnavailable } = await rtcService.acquireLocalMedia(currentCall.callType);
 
-      // 2. Initialize PeerConnection
+      // 2. Initialize PeerConnection (Callee is polite peer)
+      rtcService.setIsPolitePeer(true);
       rtcService.initPeerConnection(
         currentCall.callId,
         stream,
@@ -1305,6 +1383,10 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
 
       const { stream, cameraUnavailable } = await rtcService.acquireLocalMedia(info.callType);
 
+      const currentUid = auth.currentUser?.uid;
+      const isCaller = info.callerId && currentUid ? info.callerId === currentUid : true;
+      rtcService.setIsPolitePeer(!isCaller);
+
       rtcService.initPeerConnection(
         info.callId,
         stream,
@@ -1319,9 +1401,6 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         info.callType,
         freshSessionId
       );
-
-      const currentUid = auth.currentUser?.uid;
-      const isCaller = info.callerId && currentUid ? info.callerId === currentUid : true;
       const recoveredCall: ActiveCall = {
         callId: info.callId,
         sessionId: freshSessionId,
