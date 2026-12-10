@@ -10,6 +10,8 @@
  * - Clean Web Audio synthesis for custom presets and fallback on autoplay blockage.
  */
 
+import { getApiUrl } from './mediaService';
+
 export interface RingtonePreset {
   id: string;
   name: string;
@@ -155,6 +157,49 @@ class RingtoneService {
     }
   }
 
+  async applyAccountPreference(r: { id?: string; name?: string } | null | undefined, token: string, userId: string) {
+    this.currentUserId = userId;
+    this.authToken = token;
+
+    try {
+      if (r && r.id) {
+        this.currentPresetId = r.id;
+        this.currentPresetName = r.name || 'Wibby Classic';
+
+        if (r.id === 'custom') {
+          const cached = await getStoredCustomRingtone(userId);
+          if (cached && cached.blob) {
+            if (this.customBlobUrl) URL.revokeObjectURL(this.customBlobUrl);
+            this.customBlobUrl = URL.createObjectURL(cached.blob);
+            this.customRingtoneName = cached.name || r.name || 'Custom Ringtone';
+          } else {
+            try {
+              const apiUrl = getApiUrl();
+              const audioRes = await fetch(`${apiUrl}/api/users/ringtone-audio`, {
+                headers: { Authorization: `Bearer ${token}` }
+              });
+              if (audioRes.ok) {
+                const blob = await audioRes.blob();
+                await saveStoredCustomRingtone(blob, r.name || 'Custom Ringtone', userId);
+                if (this.customBlobUrl) URL.revokeObjectURL(this.customBlobUrl);
+                this.customBlobUrl = URL.createObjectURL(blob);
+                this.customRingtoneName = r.name || 'Custom Ringtone';
+              }
+            } catch (downloadErr) {
+              console.warn('[RINGTONE] Could not download remote custom ringtone:', downloadErr);
+            }
+          }
+        }
+      }
+      this.isAccountSynced = true;
+    } catch (err) {
+      console.warn('[RINGTONE] Preference apply error, using local fallback:', err);
+    }
+
+    this.updateActiveAudioSource();
+    this.notifyStateListeners();
+  }
+
   /**
    * Authoritative account sync on login/app mount.
    * Fetches preference from backend MongoDB, downloads custom ringtone if needed, and caches locally.
@@ -164,41 +209,14 @@ class RingtoneService {
     this.authToken = token;
 
     try {
-      const res = await fetch('/api/users/preferences', {
+      const apiUrl = getApiUrl();
+      const res = await fetch(`${apiUrl}/api/users/preferences`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
         const data = await res.json();
-        const r = data?.preferences?.ringtone;
-        if (r && r.id) {
-          this.currentPresetId = r.id;
-          this.currentPresetName = r.name || 'Wibby Classic';
-
-          if (r.id === 'custom') {
-            const cached = await getStoredCustomRingtone(userId);
-            if (cached && cached.blob) {
-              if (this.customBlobUrl) URL.revokeObjectURL(this.customBlobUrl);
-              this.customBlobUrl = URL.createObjectURL(cached.blob);
-              this.customRingtoneName = cached.name || r.name || 'Custom Ringtone';
-            } else {
-              // Download from server GridFS
-              try {
-                const audioRes = await fetch('/api/users/ringtone-audio', {
-                  headers: { Authorization: `Bearer ${token}` }
-                });
-                if (audioRes.ok) {
-                  const blob = await audioRes.blob();
-                  await saveStoredCustomRingtone(blob, r.name || 'Custom Ringtone', userId);
-                  if (this.customBlobUrl) URL.revokeObjectURL(this.customBlobUrl);
-                  this.customBlobUrl = URL.createObjectURL(blob);
-                  this.customRingtoneName = r.name || 'Custom Ringtone';
-                }
-              } catch (downloadErr) {
-                console.warn('[RINGTONE] Could not download remote custom ringtone:', downloadErr);
-              }
-            }
-          }
-        }
+        await this.applyAccountPreference(data?.preferences?.ringtone, token, userId);
+        return;
       }
       this.isAccountSynced = true;
     } catch (err) {
@@ -255,7 +273,8 @@ class RingtoneService {
     const effectiveToken = token || this.authToken;
     if (effectiveToken) {
       try {
-        await fetch('/api/users/preferences', {
+        const apiUrl = getApiUrl();
+        await fetch(`${apiUrl}/api/users/preferences`, {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
@@ -334,7 +353,8 @@ class RingtoneService {
       try {
         const formData = new FormData();
         formData.append('file', file);
-        const uploadRes = await fetch('/api/users/ringtone', {
+        const apiUrl = getApiUrl();
+        const uploadRes = await fetch(`${apiUrl}/api/users/ringtone`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${effectiveToken}` },
           body: formData

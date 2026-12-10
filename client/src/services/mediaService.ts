@@ -12,6 +12,7 @@ export interface UploadMediaOptions {
   conversationId: string;
   file: File;
   caption?: string;
+  e2ee?: { ciphertext: string; iv: string; version: number };
   clientMessageId?: string;
   replyToMessageId?: string | null;
   forwardedFromMessageId?: string | null;
@@ -25,24 +26,24 @@ export interface UploadMediaHandle {
   abort: () => void;
 }
 
-const MAX_BLOB_CACHE_SIZE = 60;
+const MAX_BLOB_CACHE_SIZE = 120;
 const blobUrlCache = new Map<string, string>();
 const inFlightPromises = new Map<string, Promise<string>>();
 
-function setCachedBlobUrl(key: string, url: string) {
-  if (blobUrlCache.size >= MAX_BLOB_CACHE_SIZE) {
-    const oldestKey = blobUrlCache.keys().next().value;
-    if (oldestKey) {
-      const oldUrl = blobUrlCache.get(oldestKey);
-      if (oldUrl) {
-        try {
-          URL.revokeObjectURL(oldUrl);
-        } catch {}
-      }
-      blobUrlCache.delete(oldestKey);
-    }
+function setBoundedBlobCache(key: string, url: string) {
+  if (blobUrlCache.has(key)) {
+    blobUrlCache.delete(key);
   }
   blobUrlCache.set(key, url);
+  while (blobUrlCache.size > MAX_BLOB_CACHE_SIZE) {
+    const oldestKey = blobUrlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestUrl = blobUrlCache.get(oldestKey);
+    blobUrlCache.delete(oldestKey);
+    if (oldestUrl) {
+      try { URL.revokeObjectURL(oldestUrl); } catch {}
+    }
+  }
 }
 
 /**
@@ -105,6 +106,7 @@ export function uploadMedia({
   conversationId,
   file,
   caption,
+  e2ee,
   clientMessageId,
   replyToMessageId,
   forwardedFromMessageId,
@@ -123,7 +125,12 @@ export function uploadMedia({
         const token = await currentUser.getIdToken(forceRefreshToken);
         const formData = new FormData();
         formData.append('file', file);
-        if (caption) formData.append('caption', caption);
+        if (e2ee) {
+          formData.append('caption', '[Encrypted Message]');
+          formData.append('e2ee', JSON.stringify(e2ee));
+        } else if (caption) {
+          formData.append('caption', caption);
+        }
         if (clientMessageId) formData.append('clientMessageId', clientMessageId);
         if (replyToMessageId) formData.append('replyToMessageId', replyToMessageId);
         if (forwardedFromMessageId) formData.append('forwardedFromMessageId', forwardedFromMessageId);
@@ -291,7 +298,7 @@ export async function getAuthenticatedMediaBlobUrl(_conversationId: string, medi
 
       const blob = await response.blob();
       const blobUrl = URL.createObjectURL(blob);
-      setCachedBlobUrl(cacheKey, blobUrl);
+      setBoundedBlobCache(cacheKey, blobUrl);
       return blobUrl;
     } finally {
       inFlightPromises.delete(cacheKey);

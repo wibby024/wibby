@@ -1,6 +1,9 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { ObjectId } from 'mongodb';
 import { requireAuth } from '../middleware/auth.js';
 import { getDb } from '../lib/mongodb.js';
@@ -11,15 +14,21 @@ import {
   validateFileSize, 
   sanitizeFileName 
 } from '../config/media.js';
-import { getStorageProvider } from '../services/storage/index.js';
+import { getStorageProvider, pipeStreamSafe } from '../services/storage/index.js';
 import { serializeMessage } from '../utils/serializer.js';
 import { getNextMessageSeq } from '../utils/sequence.js';
 
 const router = Router({ mergeParams: true });
 
-// Multer memory storage with file size limit
+// Stream multipart uploads to OS temp disk instead of buffering up to 50MB in Node RAM
+const uploadDir = path.join(os.tmpdir(), 'wibby-uploads');
+fs.mkdirSync(uploadDir, { recursive: true });
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadDir),
+    filename: (_req, _file, cb) => cb(null, `${crypto.randomUUID()}.tmp`)
+  }),
   limits: {
     fileSize: MEDIA_LIMITS.MAX_TOTAL_FILE_SIZE,
     files: 1
@@ -37,9 +46,10 @@ async function verifyMembership(req: Request, res: Response, next: any) {
       return res.status(400).json({ error: 'Invalid conversation ID' });
     }
 
-    const conversation = await db.collection('conversations').findOne({
-      _id: new ObjectId(conversationId)
-    });
+    const conversation = await db.collection('conversations').findOne(
+      { _id: new ObjectId(conversationId) },
+      { projection: { _id: 1, members: 1 } }
+    );
 
     if (!conversation) {
       return res.status(404).json({ error: 'Conversation not found' });
@@ -70,15 +80,32 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
   const db = getDb();
   const storage = getStorageProvider();
   let uploadedKey: string | null = null;
+  const tempFilePath = req.file?.path;
 
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No file provided' });
     }
 
-    const { originalname, mimetype, size, buffer } = req.file;
+    const { originalname, mimetype, size } = req.file;
     const clientMessageId = req.body.clientMessageId as string | undefined;
-    const caption = typeof req.body.caption === 'string' ? req.body.caption.trim().slice(0, 2000) : '';
+    const rawCaption = typeof req.body.caption === 'string' ? req.body.caption.trim().slice(0, 2000) : '';
+    let parsedE2ee: { ciphertext: string; iv: string; version: number } | null = null;
+    if (req.body.e2ee) {
+      try {
+        const rawE2ee = typeof req.body.e2ee === 'string' ? JSON.parse(req.body.e2ee) : req.body.e2ee;
+        if (rawE2ee && typeof rawE2ee.ciphertext === 'string' && rawE2ee.ciphertext && typeof rawE2ee.iv === 'string' && rawE2ee.iv) {
+          parsedE2ee = {
+            ciphertext: rawE2ee.ciphertext,
+            iv: rawE2ee.iv,
+            version: typeof rawE2ee.version === 'number' ? rawE2ee.version : 1
+          };
+        }
+      } catch {
+        parsedE2ee = null;
+      }
+    }
+    const caption = parsedE2ee ? '[Encrypted Message]' : rawCaption;
     const replyToMessageId = req.body.replyToMessageId as string | undefined;
     const forwardedFromMessageId = req.body.forwardedFromMessageId as string | undefined;
 
@@ -129,12 +156,27 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
     const randomUuid = crypto.randomUUID();
     const storageKey = `${conversationId}/${year}/${month}/${randomUuid}-${sanitizedName}`;
 
-    // 4. Upload binary to StorageProvider
-    await storage.upload(buffer, storageKey, mimetype, {
-      conversationId,
-      senderId: user.uid,
-      originalName: sanitizedName
-    });
+    // 4. Stream binary from temp disk file to StorageProvider (constant RAM usage)
+    if (storage.uploadFile && tempFilePath) {
+      await storage.uploadFile(tempFilePath, storageKey, mimetype, {
+        conversationId,
+        senderId: user.uid,
+        originalName: sanitizedName
+      });
+    } else if (tempFilePath) {
+      const fileBuffer = await fs.promises.readFile(tempFilePath);
+      await storage.upload(fileBuffer, storageKey, mimetype, {
+        conversationId,
+        senderId: user.uid,
+        originalName: sanitizedName
+      });
+    } else {
+      await storage.upload(req.file.buffer, storageKey, mimetype, {
+        conversationId,
+        senderId: user.uid,
+        originalName: sanitizedName
+      });
+    }
     uploadedKey = storageKey;
 
     // 5. Create MongoDB message document
@@ -148,6 +190,7 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
       senderId: user.uid,
       type: mediaType,
       text: caption,
+      e2ee: parsedE2ee,
       mediaUrl: `/api/conversations/${conversationId}/media/${storageKey}`,
       mediaKey: storageKey,
       mimeType: mimetype,
@@ -226,6 +269,10 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
       storage.delete(uploadedKey).catch(() => {});
     }
     res.status(500).json({ error: error.message || 'Failed to upload media' });
+  } finally {
+    if (tempFilePath) {
+      fs.promises.unlink(tempFilePath).catch(() => {});
+    }
   }
 });
 
@@ -425,10 +472,10 @@ router.post('/batch-delete', async (req: Request, res: Response) => {
     }
 
     // Find the targeted messages that belong to this conversation
-    const messagesToDelete = await db.collection('messages').find({
-      _id: { $in: validObjIds },
-      conversationId: convObjId
-    }).toArray();
+    const messagesToDelete = await db.collection('messages').find(
+      { _id: { $in: validObjIds }, conversationId: convObjId },
+      { projection: { _id: 1, mediaKey: 1 } }
+    ).toArray();
 
     let physicalDeletedCount = 0;
 
@@ -496,10 +543,10 @@ router.get('/*mediaKey', async (req: Request, res: Response) => {
 
     const db = getDb();
     // Retrieve metadata from messages collection for content type and original filename
-    const message = await db.collection('messages').findOne({
-      conversationId: new ObjectId(conversationId),
-      mediaKey: mediaKey
-    });
+    const message = await db.collection('messages').findOne(
+      { conversationId: new ObjectId(conversationId), mediaKey: mediaKey },
+      { projection: { mimeType: 1, fileName: 1 } }
+    );
 
     const isDownload = req.query.download === 'true';
     const storageResult = await storage.getStream(mediaKey);
@@ -536,14 +583,14 @@ router.get('/*mediaKey', async (req: Request, res: Response) => {
 
       if ((storage as any).getRangeStream) {
         const rangeStream = (storage as any).getRangeStream(mediaKey, start, end);
-        return rangeStream.pipe(res);
+        return pipeStreamSafe(rangeStream, res);
       }
     }
 
     if (totalSize) {
       res.setHeader('Content-Length', totalSize);
     }
-    storageResult.stream.pipe(res);
+    pipeStreamSafe(storageResult.stream, res);
   } catch (error: any) {
     console.error('Stream media error:', error);
     if (error.message === 'File not found') {

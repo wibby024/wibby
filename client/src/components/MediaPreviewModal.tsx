@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { formatFileSize, validateClientFile, ACCEPT_PATTERNS, type MediaCategory } from '../config/media';
 import { uploadMedia, type UploadProgressEvent, type UploadMediaHandle } from '../services/mediaService';
+import { e2eeService } from '../services/e2eeService';
+import { useAuth } from '../context/AuthContext';
 import { generateUUID } from '../utils/uuid';
 import './MediaPreviewModal.css';
 
@@ -23,6 +25,8 @@ export interface PreviewFileItem {
 
 interface MediaPreviewModalProps {
   conversationId: string;
+  partnerUid?: string;
+  partnerPublicKey?: string;
   initialFiles: InitialMediaFile[];
   replyToMessageId?: string | null;
   onSuccess: (message: any) => void;
@@ -38,11 +42,14 @@ function formatDuration(seconds: number): string {
 
 export default function MediaPreviewModal({
   conversationId,
+  partnerUid,
+  partnerPublicKey,
   initialFiles,
   replyToMessageId,
   onSuccess,
   onCancel
 }: MediaPreviewModalProps) {
+  const { user } = useAuth();
   const [items, setItems] = useState<PreviewFileItem[]>(() => {
     return initialFiles.map(f => {
       const isMedia = f.category === 'image' || f.category === 'video';
@@ -212,8 +219,39 @@ export default function MediaPreviewModal({
       setItems(prev => prev.map((item, idx) => idx === i ? { ...item, status: 'uploading', progress: 0 } : item));
 
       const clientMessageId = generateUUID();
-      // Attach caption to the first item
+      // Attach caption to the first item (E2EE encrypted)
       const itemCaption = (i === 0) ? caption.trim() : '';
+      let captionE2ee: { ciphertext: string; iv: string; version: number } | undefined;
+
+      if (itemCaption) {
+        if (!partnerUid || !user) {
+          setItems(prev => prev.map((item, idx) =>
+            idx === i ? { ...item, status: 'failed', error: 'E2EE key unavailable for caption' } : item
+          ));
+          setUploadPhase('error');
+          setErrorMessage('Caption blocked: E2EE session for partner is unavailable.');
+          setIsUploading(false);
+          return;
+        }
+        try {
+          const token = await user.getIdToken();
+          await e2eeService.init(user.uid, token);
+          await e2eeService.ensureSession(partnerUid, partnerPublicKey, token);
+          const enc = await e2eeService.encrypt(itemCaption, partnerUid);
+          if (!enc) {
+            throw new Error('Caption encryption failed');
+          }
+          captionE2ee = enc;
+        } catch (encErr: any) {
+          setItems(prev => prev.map((item, idx) =>
+            idx === i ? { ...item, status: 'failed', error: encErr?.message || 'E2EE encryption failed' } : item
+          ));
+          setUploadPhase('error');
+          setErrorMessage('Caption blocked: E2EE key for partner is unavailable.');
+          setIsUploading(false);
+          return;
+        }
+      }
 
       console.log('[WIBBY MEDIA] upload starting for item', i + 1, 'of', totalCount, ':', currentItem.file.name);
 
@@ -221,6 +259,7 @@ export default function MediaPreviewModal({
         conversationId,
         file: currentItem.file,
         caption: itemCaption,
+        e2ee: captionE2ee,
         clientMessageId,
         replyToMessageId,
         onProgress: (progress: UploadProgressEvent) => {
@@ -236,6 +275,9 @@ export default function MediaPreviewModal({
 
       try {
         const sentMessage = await handle.promise;
+        if (captionE2ee && sentMessage) {
+          sentMessage.text = itemCaption;
+        }
         console.log('[WIBBY MEDIA] upload response / message created:', sentMessage);
         completedCount++;
         setItems(prev => prev.map((item, idx) => 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, lazy, Suspense } from 'react'
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react'
 import { useAuth } from './context/AuthContext'
 import { useSocket, SocketProvider } from './context/SocketContext'
 import { CallProvider, useCall } from './context/CallContext'
@@ -34,8 +34,7 @@ function LoadingScreen() {
 function WibbyAppWrapper() {
   const { user, signOut } = useAuth();
   const { socket } = useSocket();
-  const { startCall, callState, activeCall } = useCall();
-  const isCallActive = Boolean(activeCall || callState === 'CONNECTING' || callState === 'CONNECTED' || callState === 'RECONNECTING');
+  const { startCall } = useCall();
 
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [isPaired, setIsPaired] = useState<boolean | null>(() => {
@@ -169,31 +168,28 @@ function WibbyAppWrapper() {
       notificationService.init();
       ringtoneService.setUserId(user.uid);
 
-      // Non-blocking parallel preferences sync
+      // Non-blocking single preferences sync (shared between theme and ringtone service)
       (async () => {
         try {
           const token = await user.getIdToken();
           const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
-          await Promise.allSettled([
-            ringtoneService.syncWithAccount(token, user.uid),
-            fetch(`${apiUrl}/api/users/preferences`, {
-              headers: { Authorization: `Bearer ${token}` }
-            }).then(async (prefRes) => {
-              if (prefRes.ok) {
-                const prefData = await prefRes.json();
-                const prefs = prefData?.preferences;
-                if (prefs) {
-                  if (prefs.themeMode && (prefs.themeMode === 'light' || prefs.themeMode === 'dark')) {
-                    setTheme(prefs.themeMode);
-                  }
-                  if (prefs.themeFamily) {
-                    setChatThemePreset(prefs.themeFamily as ChatThemePreset);
-                  }
-                }
+          const prefRes = await fetch(`${apiUrl}/api/users/preferences`, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (prefRes.ok) {
+            const prefData = await prefRes.json();
+            const prefs = prefData?.preferences;
+            if (prefs) {
+              if (prefs.themeMode && (prefs.themeMode === 'light' || prefs.themeMode === 'dark')) {
+                setTheme(prefs.themeMode);
               }
-            })
-          ]);
+              if (prefs.themeFamily) {
+                setChatThemePreset(prefs.themeFamily as ChatThemePreset);
+              }
+              await ringtoneService.applyAccountPreference(prefs.ringtone, token, user.uid);
+            }
+          }
         } catch (syncErr) {
           console.warn('[WIBBY PREFERENCES] Sync error:', syncErr);
         }
@@ -213,7 +209,7 @@ function WibbyAppWrapper() {
     };
   }, [socket]);
 
-  const toggleTheme = () => {
+  const toggleTheme = useCallback(() => {
     setTheme(prev => {
       const next = prev === 'dark' ? 'light' : 'dark';
       localStorage.setItem('wibby-theme', next);
@@ -236,7 +232,12 @@ function WibbyAppWrapper() {
       }
       return next;
     });
-  };
+  }, [user]);
+
+  const isPairedRef = useRef(isPaired);
+  isPairedRef.current = isPaired;
+  const partnerRef = useRef(partner);
+  partnerRef.current = partner;
 
   const checkStatus = useCallback(async () => {
     try {
@@ -393,8 +394,10 @@ function WibbyAppWrapper() {
 
     const handleNewMessage = (msg: any) => {
       if (user && msg.senderId !== user.uid) {
-        const preview = msg.text || (msg.type === 'image' ? 'Sent a photo' : msg.type === 'video' ? 'Sent a video' : msg.type === 'audio' ? 'Sent a voice message' : msg.fileName || 'Sent an attachment');
-        const sender = resolvePartnerName(partner);
+        const preview = msg.e2ee
+          ? (msg.type === 'image' ? 'Sent a photo' : msg.type === 'video' ? 'Sent a video' : msg.type === 'audio' ? 'Sent a voice message' : 'New encrypted message')
+          : (msg.text || (msg.type === 'image' ? 'Sent a photo' : msg.type === 'video' ? 'Sent a video' : msg.type === 'audio' ? 'Sent a voice message' : msg.fileName || 'Sent an attachment'));
+        const sender = resolvePartnerName(partnerRef.current);
         notificationService.onNewMessage(sender, preview);
       }
     };
@@ -440,7 +443,7 @@ function WibbyAppWrapper() {
       socket.off('session:force_logout', handleForceLogout);
       socket.off('new_message', handleNewMessage);
     };
-  }, [socket, conversationId, signOut, user, partner, isCallActive]);
+  }, [socket, conversationId, signOut, user]);
 
   // Window focus & visibility reset for unread notifications & presence sync
   useEffect(() => {
@@ -467,7 +470,7 @@ function WibbyAppWrapper() {
     };
   }, [socket]);
 
-  // Synchronize presence on socket connect and periodically every 20 seconds
+  // Synchronize presence periodically every 20 seconds (initial presence is pushed by server on connect)
   useEffect(() => {
     if (!socket) return;
     const requestPresence = () => {
@@ -476,15 +479,9 @@ function WibbyAppWrapper() {
       }
     };
 
-    if (socket.connected) {
-      requestPresence();
-    }
-    socket.on('connect', requestPresence);
-
     const interval = setInterval(requestPresence, 20000);
 
     return () => {
-      socket.off('connect', requestPresence);
       clearInterval(interval);
     };
   }, [socket, isPaired]);
@@ -544,7 +541,7 @@ function WibbyAppWrapper() {
 
   const [chatClearCount, setChatClearCount] = useState(0);
 
-  const handleClearChat = async (mode: 'everything' | 'messages_only' = 'messages_only') => {
+  const handleClearChat = useCallback(async (mode: 'everything' | 'messages_only' = 'messages_only') => {
     if (!conversationId || !user) return;
     try {
       const token = await user.getIdToken();
@@ -564,11 +561,30 @@ function WibbyAppWrapper() {
     } catch (err) {
       console.error('Clear chat error:', err);
     }
-  };
+  }, [conversationId, user]);
 
   const handleOpenTogether = useCallback(() => {
     setShowTogether(prev => !prev);
   }, []);
+
+  const handleOpenSidebar = useCallback(() => setSidebarOpen(true), []);
+  const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+  const handleOpenSettings = useCallback(() => {
+    setSidebarOpen(false);
+    setShowSettingsModal(true);
+  }, []);
+  const handleOpenSearch = useCallback(() => {
+    setSidebarOpen(false);
+    if (isPairedRef.current && conversationId) setShowSearchModal(true);
+  }, [conversationId]);
+  const handleOpenMedia = useCallback(() => {
+    setSidebarOpen(false);
+    if (isPairedRef.current && conversationId) setShowMediaGallery(true);
+  }, [conversationId]);
+  const handleOpenSearchDirect = useCallback(() => setShowSearchModal(true), []);
+  const handleOpenInfoDrawerDirect = useCallback(() => setShowInfoDrawer(true), []);
+  const handleOpenMediaDirect = useCallback(() => setShowMediaGallery(true), []);
+  const handleOpenGameDirect = useCallback(() => setShowGameModal(true), []);
 
   if (isPaired === null) {
     return <LoadingScreen />
@@ -578,38 +594,29 @@ function WibbyAppWrapper() {
     <div className="app-layout">
       <Sidebar
         isOpen={sidebarOpen}
-        onClose={() => setSidebarOpen(false)}
+        onClose={handleCloseSidebar}
         isPaired={isPaired}
         partner={partner}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onOpenSettings={() => {
-          setSidebarOpen(false);
-          setShowSettingsModal(true);
-        }}
-        onOpenSearch={() => {
-          setSidebarOpen(false);
-          if (isPaired && conversationId) setShowSearchModal(true);
-        }}
-        onOpenMedia={() => {
-          setSidebarOpen(false);
-          if (isPaired && conversationId) setShowMediaGallery(true);
-        }}
+        onOpenSettings={handleOpenSettings}
+        onOpenSearch={handleOpenSearch}
+        onOpenMedia={handleOpenMedia}
       />
 
       <main className={`chat-panel chat-theme-${chatThemePreset}`}>
         {isPaired && conversationId ? (
           <>
             <ChatHeader
-              onMenuClick={() => setSidebarOpen(true)}
+              onMenuClick={handleOpenSidebar}
               partner={partner}
               conversationId={conversationId}
-              onOpenSearch={() => setShowSearchModal(true)}
-              onOpenInfoDrawer={() => setShowInfoDrawer(true)}
-              onOpenMedia={() => setShowMediaGallery(true)}
+              onOpenSearch={handleOpenSearchDirect}
+              onOpenInfoDrawer={handleOpenInfoDrawerDirect}
+              onOpenMedia={handleOpenMediaDirect}
               onOpenTogether={handleOpenTogether}
               isTogetherOpen={showTogether}
-              onOpenGame={() => setShowGameModal(true)}
+              onOpenGame={handleOpenGameDirect}
               onClearChat={handleClearChat}
             />
             {showTogether && (
@@ -623,12 +630,12 @@ function WibbyAppWrapper() {
               key={`${conversationId}_${chatClearCount}`}
               conversationId={conversationId}
               partner={partner}
-              onOpenGame={() => setShowGameModal(true)}
+              onOpenGame={handleOpenGameDirect}
               jumpTarget={jumpTarget}
             />
           </>
         ) : (
-          <PairingScreen onPaired={() => checkStatus()} onMenuClick={() => setSidebarOpen(true)} />
+          <PairingScreen onPaired={() => checkStatus()} onMenuClick={handleOpenSidebar} />
         )}
       </main>
 

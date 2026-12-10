@@ -86,13 +86,13 @@ app.get(["/api/users/avatar-file/*key", "/api/conversations/media/avatars/*key"]
     if (!key || key.includes("..")) {
       return res.status(400).json({ error: "Invalid avatar key" });
     }
-    const { getStorageProvider } = await import("./services/storage/index.js");
+    const { getStorageProvider, pipeStreamSafe } = await import("./services/storage/index.js");
     const storage = getStorageProvider();
     const result = await storage.getStream(key);
     res.setHeader("Content-Type", result.mimeType || "image/jpeg");
     res.setHeader("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
     if (result.size) res.setHeader("Content-Length", result.size);
-    result.stream.pipe(res);
+    pipeStreamSafe(result.stream, res);
   } catch {
     res.status(404).json({ error: "Avatar not found" });
   }

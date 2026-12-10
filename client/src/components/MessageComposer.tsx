@@ -18,6 +18,8 @@ import './MessageComposer.css';
 
 interface MessageComposerProps {
   conversationId?: string;
+  partnerUid?: string;
+  partnerPublicKey?: string;
   onSend: (text: string) => Promise<void>;
   onSendSpecial?: (data: { type: string; poll?: any; location?: any; contact?: any; sticker?: any }) => Promise<void>;
   onMediaSent?: (message: any) => void;
@@ -34,6 +36,8 @@ interface MessageComposerProps {
 
 export default function MessageComposer({ 
   conversationId,
+  partnerUid,
+  partnerPublicKey,
   onSend,
   onSendSpecial,
   onMediaSent,
@@ -148,7 +152,14 @@ export default function MessageComposer({
     const isFocused = document.activeElement === textarea;
 
     if (!message) {
-      textarea.style.height = '';
+      if (textarea.style.height) {
+        textarea.style.height = '';
+      }
+      return;
+    }
+
+    // Fast path for short single-line input: avoid synchronous offsetHeight/scrollHeight reflow on every keystroke
+    if (!message.includes('\n') && message.length < 36 && !textarea.style.height) {
       return;
     }
 
@@ -685,6 +696,8 @@ export default function MessageComposer({
       {selectedFilesForPreview && selectedFilesForPreview.length > 0 && conversationId && (
         <MediaPreviewModal
           conversationId={conversationId}
+          partnerUid={partnerUid}
+          partnerPublicKey={partnerPublicKey}
           initialFiles={selectedFilesForPreview}
           replyToMessageId={replyingTo?.id}
           onSuccess={(newMediaMsg) => {

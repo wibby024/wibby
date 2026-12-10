@@ -1,18 +1,27 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { requireAuth } from '../middleware/auth.js';
 import { getDb } from '../lib/mongodb.js';
 import { z } from 'zod';
 import rateLimit from 'express-rate-limit';
-import { getStorageProvider } from '../services/storage/index.js';
+import { getStorageProvider, pipeStreamSafe } from '../services/storage/index.js';
 import { auth as adminAuth } from '../lib/firebaseAdmin.js';
 import { ObjectId } from 'mongodb';
 
 const router = Router();
 
+const userUploadDir = path.join(os.tmpdir(), 'wibby-uploads');
+fs.mkdirSync(userUploadDir, { recursive: true });
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, userUploadDir),
+    filename: (_req, _file, cb) => cb(null, `${crypto.randomUUID()}.tmp`)
+  }),
   limits: {
     fileSize: 5 * 1024 * 1024, // 5MB avatar
     files: 1
@@ -211,7 +220,10 @@ router.put('/profile', requireAuth, async (req: Request, res: Response) => {
       if (parsed.avatarType === 'initial') {
         updateFields.avatarUrl = null;
       } else if (parsed.avatarType === 'photo') {
-        const existing = await db.collection('users').findOne({ firebaseUid: user.uid });
+        const existing = await db.collection('users').findOne(
+      { firebaseUid: user.uid },
+      { projection: { privacy: 1 } }
+    );
         if (existing?.customAvatarUrl) {
           updateFields.avatarUrl = existing.customAvatarUrl;
         }
@@ -263,7 +275,7 @@ router.get('/avatar-file/*key', async (req: Request, res: Response) => {
       res.setHeader('Content-Length', result.size);
     }
 
-    result.stream.pipe(res);
+    pipeStreamSafe(result.stream, res);
   } catch {
     res.status(404).json({ error: 'Avatar not found' });
   }
@@ -272,12 +284,13 @@ router.get('/avatar-file/*key', async (req: Request, res: Response) => {
 // Avatar upload
 router.post('/avatar', requireAuth, upload.single('avatar'), async (req: Request, res: Response) => {
   const user = (req as any).user;
+  const tempFilePath = req.file?.path;
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'No avatar image provided' });
     }
 
-    const { mimetype, buffer } = req.file;
+    const { mimetype } = req.file;
     if (!mimetype.startsWith('image/')) {
       return res.status(400).json({ error: 'Avatar must be an image file' });
     }
@@ -286,10 +299,23 @@ router.post('/avatar', requireAuth, upload.single('avatar'), async (req: Request
     const randomUuid = crypto.randomUUID();
     const storageKey = `avatars/${user.uid}/${randomUuid}.jpg`;
 
-    await storage.upload(buffer, storageKey, mimetype, {
-      userId: user.uid,
-      type: 'avatar'
-    });
+    if (storage.uploadFile && tempFilePath) {
+      await storage.uploadFile(tempFilePath, storageKey, mimetype, {
+        userId: user.uid,
+        type: 'avatar'
+      });
+    } else if (tempFilePath) {
+      const buf = await fs.promises.readFile(tempFilePath);
+      await storage.upload(buf, storageKey, mimetype, {
+        userId: user.uid,
+        type: 'avatar'
+      });
+    } else {
+      await storage.upload(req.file.buffer, storageKey, mimetype, {
+        userId: user.uid,
+        type: 'avatar'
+      });
+    }
 
     const avatarUrl = `/api/users/avatar-file/${storageKey}`;
     const db = getDb();
@@ -309,6 +335,10 @@ router.post('/avatar', requireAuth, upload.single('avatar'), async (req: Request
   } catch (error) {
     console.error('Avatar upload error:', error);
     res.status(500).json({ error: 'Failed to upload avatar' });
+  } finally {
+    if (tempFilePath) {
+      fs.promises.unlink(tempFilePath).catch(() => {});
+    }
   }
 });
 
@@ -323,7 +353,10 @@ router.post('/profile', requireAuth, async (req: Request, res: Response) => {
     const cleanDisplayName = parsed.displayName.trim();
 
     // Check if user already exists
-    const existing = await db.collection('users').findOne({ firebaseUid: user.uid });
+    const existing = await db.collection('users').findOne(
+      { firebaseUid: user.uid },
+      { projection: { privacy: 1 } }
+    );
     if (existing) {
       await db.collection('users').updateOne(
         { _id: existing._id },
@@ -382,7 +415,10 @@ router.get('/privacy', requireAuth, async (req: Request, res: Response) => {
   const user = (req as any).user;
   try {
     const db = getDb();
-    const existing = await db.collection('users').findOne({ firebaseUid: user.uid });
+    const existing = await db.collection('users').findOne(
+      { firebaseUid: user.uid },
+      { projection: { privacy: 1 } }
+    );
     const privacy = existing?.privacy || {
       lastSeen: 'partner',
       readReceipts: true,
@@ -504,25 +540,31 @@ router.post('/resolve-username', resolveLimiter, async (req: Request, res: Respo
     const lowerRaw = raw.toLowerCase();
 
     // Look for matching user by username (clean or @), or by email, prioritizing docs with valid email
-    let existing = await db.collection('users').findOne({
-      $or: [
-        { username: clean },
-        { username: `@${clean}` },
-        { email: clean },
-        { email: lowerRaw }
-      ],
-      email: { $exists: true, $type: 'string', $ne: '' }
-    });
-
-    if (!existing) {
-      existing = await db.collection('users').findOne({
+    let existing = await db.collection('users').findOne(
+      {
         $or: [
           { username: clean },
           { username: `@${clean}` },
           { email: clean },
           { email: lowerRaw }
-        ]
-      });
+        ],
+        email: { $exists: true, $type: 'string', $ne: '' }
+      },
+      { projection: { _id: 1, email: 1, firebaseUid: 1 } }
+    );
+
+    if (!existing) {
+      existing = await db.collection('users').findOne(
+        {
+          $or: [
+            { username: clean },
+            { username: `@${clean}` },
+            { email: clean },
+            { email: lowerRaw }
+          ]
+        },
+        { projection: { _id: 1, email: 1, firebaseUid: 1 } }
+      );
     }
     
     if (!existing) {
@@ -641,7 +683,10 @@ router.get('/:uid/keys', requireAuth, async (req: Request, res: Response) => {
   try {
     const targetUid = req.params.uid;
     const db = getDb();
-    const targetUser = await db.collection('users').findOne({ firebaseUid: targetUid });
+    const targetUser = await db.collection('users').findOne(
+      { firebaseUid: targetUid },
+      { projection: { e2eePublicKey: 1 } }
+    );
     if (!targetUser || !targetUser.e2eePublicKey) {
       return res.status(404).json({ error: 'Public key not found' });
     }
@@ -653,7 +698,10 @@ router.get('/:uid/keys', requireAuth, async (req: Request, res: Response) => {
 });
 
 const ringtoneUpload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, userUploadDir),
+    filename: (_req, _file, cb) => cb(null, `${crypto.randomUUID()}.tmp`)
+  }),
   limits: {
     fileSize: 8 * 1024 * 1024, // 8MB limit
     files: 1
@@ -687,7 +735,10 @@ router.get('/preferences', requireAuth, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user;
     const db = getDb();
-    const userDoc = await db.collection('users').findOne({ firebaseUid: user.uid });
+    const userDoc = await db.collection('users').findOne(
+      { firebaseUid: user.uid },
+      { projection: { preferences: 1 } }
+    );
 
     const defaultPreferences = {
       themeMode: 'dark',
@@ -751,6 +802,7 @@ router.patch('/preferences', requireAuth, async (req: Request, res: Response) =>
  * Upload custom ringtone file (Persisted to GridFS in MongoDB Atlas)
  */
 router.post('/ringtone', requireAuth, ringtoneUpload.single('file'), async (req: Request, res: Response) => {
+  const tempFilePath = req.file?.path;
   try {
     const user = (req as any).user;
     if (!req.file) {
@@ -761,10 +813,23 @@ router.post('/ringtone', requireAuth, ringtoneUpload.single('file'), async (req:
     const key = `ringtones/${user.uid}`;
     const cleanName = req.file.originalname.replace(/\.[^/.]+$/, '').slice(0, 50) || 'Custom Ringtone';
 
-    await storage.upload(req.file.buffer, key, req.file.mimetype, {
-      originalName: req.file.originalname,
-      userId: user.uid
-    });
+    if (storage.uploadFile && tempFilePath) {
+      await storage.uploadFile(tempFilePath, key, req.file.mimetype, {
+        originalName: req.file.originalname,
+        userId: user.uid
+      });
+    } else if (tempFilePath) {
+      const buf = await fs.promises.readFile(tempFilePath);
+      await storage.upload(buf, key, req.file.mimetype, {
+        originalName: req.file.originalname,
+        userId: user.uid
+      });
+    } else {
+      await storage.upload(req.file.buffer, key, req.file.mimetype, {
+        originalName: req.file.originalname,
+        userId: user.uid
+      });
+    }
 
     const ringtoneMeta = {
       id: 'custom',
@@ -789,6 +854,10 @@ router.post('/ringtone', requireAuth, ringtoneUpload.single('file'), async (req:
   } catch (err: any) {
     console.error('[WIBBY RINGTONE] Upload error:', err);
     res.status(500).json({ error: err?.message || 'Failed to upload custom ringtone' });
+  } finally {
+    if (tempFilePath) {
+      fs.promises.unlink(tempFilePath).catch(() => {});
+    }
   }
 });
 
@@ -808,7 +877,7 @@ router.get('/ringtone-audio', requireAuth, async (req: Request, res: Response) =
       res.setHeader('Content-Length', streamResult.size);
     }
     res.setHeader('Cache-Control', 'private, max-age=86400');
-    streamResult.stream.pipe(res);
+    pipeStreamSafe(streamResult.stream, res);
   } catch (err: any) {
     console.warn('[WIBBY RINGTONE] Audio not found or streaming error:', err?.message);
     res.status(404).json({ error: 'Custom ringtone audio not found' });

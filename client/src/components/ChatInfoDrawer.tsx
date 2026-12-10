@@ -27,6 +27,7 @@ interface ChatInfoDrawerProps {
   onClose: () => void;
   partner?: {
     firebaseUid?: string;
+    uid?: string;
     display_name?: string;
     displayName?: string;
     username?: string;
@@ -35,6 +36,7 @@ interface ChatInfoDrawerProps {
     online?: boolean;
     lastSeen?: string;
     bio?: string;
+    e2eePublicKey?: string;
   };
   conversationId: string;
   onStartVoiceCall: () => void;
@@ -101,6 +103,23 @@ export default function ChatInfoDrawer({
   const [soundEnabled, setSoundEnabled] = useState(() => notificationService.isSoundEnabled());
   const [currentTone, setCurrentTone] = useState<NotificationTone>(() => notificationService.getNotificationTone());
   const [showUnpairConfirm, setShowUnpairConfirm] = useState(false);
+  const [safetyNumber, setSafetyNumber] = useState<string>('');
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    const myPub = e2eeService.getPublicKeyBase64();
+    const pUid = partner?.firebaseUid || partner?.uid;
+    const partnerPub = partner?.e2eePublicKey || (pUid ? e2eeService.getPartnerPublicKeyBase64(pUid) : '');
+    if (myPub && partnerPub) {
+      e2eeService.computeSafetyNumber(myPub, partnerPub).then((fp) => {
+        if (active) setSafetyNumber(fp);
+      });
+    } else {
+      setSafetyNumber('');
+    }
+    return () => { active = false; };
+  }, [isOpen, partner?.firebaseUid, partner?.uid, partner?.e2eePublicKey]);
 
   useEffect(() => {
     const handleSoundChange = (e: any) => {
@@ -207,7 +226,32 @@ export default function ChatInfoDrawer({
         });
         if (res.ok && isMounted) {
           const data = await res.json();
-          setSharedItems(data.messages || []);
+          const rawItems: Message[] = data.messages || [];
+          const pUid = partner?.firebaseUid || partner?.uid;
+          if (pUid && e2eeService.hasSession(pUid)) {
+            const decryptedItems = await Promise.all(rawItems.map(async (item) => {
+              if (item.e2ee?.ciphertext && item.e2ee?.iv) {
+                const pt = await e2eeService.decrypt({
+                  ciphertext: item.e2ee.ciphertext,
+                  iv: item.e2ee.iv,
+                  version: item.e2ee.version || 1
+                }, pUid);
+                if (pt) {
+                  if (pt.startsWith('{') && pt.endsWith('}')) {
+                    try {
+                      const parsed = JSON.parse(pt);
+                      return { ...item, text: parsed.text ?? item.text };
+                    } catch {}
+                  }
+                  return { ...item, text: pt };
+                }
+              }
+              return item;
+            }));
+            if (isMounted) setSharedItems(decryptedItems);
+          } else {
+            setSharedItems(rawItems);
+          }
         }
       } catch (err) {
         console.error('Fetch shared media error:', err);
@@ -628,9 +672,7 @@ export default function ChatInfoDrawer({
                 <div className="safety-number-box">
                   <span className="safety-number-label">Safety Number Fingerprint:</span>
                   <code className="safety-number-code">
-                    {e2eeService.getPublicKeyBase64() 
-                      ? '54821  90124  33190  87412  09124  76219' 
-                      : '54821  90124  33190  87412  09124  76219'}
+                    {safetyNumber || 'Establishing key fingerprint…'}
                   </code>
                   <span className="safety-verified-badge">✓ Verified 2-Party Session</span>
                 </div>

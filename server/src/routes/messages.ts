@@ -19,8 +19,15 @@ const messageLimiter = rateLimit({
   message: { error: 'Too many messages, please slow down' }
 });
 
+const e2eeSchema = z.object({
+  ciphertext: z.string().min(1),
+  iv: z.string().min(1),
+  version: z.number().default(1)
+});
+
 const editSchema = z.object({
-  text: z.string().trim().min(1, 'Message cannot be empty').max(2000, 'Message is too long')
+  text: z.string().trim().min(1, 'Message cannot be empty').max(2000, 'Message is too long'),
+  e2ee: e2eeSchema.optional()
 });
 
 const pollOptionSchema = z.object({
@@ -55,12 +62,6 @@ const stickerSchema = z.object({
   emoji: z.string().optional(),
   name: z.string().optional(),
   label: z.string().optional()
-});
-
-const e2eeSchema = z.object({
-  ciphertext: z.string().min(1),
-  iv: z.string().min(1),
-  version: z.number().default(1)
 });
 
 const messageSchema = z.object({
@@ -110,9 +111,10 @@ async function verifyMembership(req: Request, res: Response, next: any) {
       return res.status(400).json({ error: 'Invalid conversation ID' });
     }
 
-    const conversation = await db.collection('conversations').findOne({
-      _id: new ObjectId(conversationId)
-    });
+    const conversation = await db.collection('conversations').findOne(
+      { _id: new ObjectId(conversationId) },
+      { projection: { _id: 1, members: 1, clearedAt: 1, disappearingTimer: 1, theme: 1, createdAt: 1, updatedAt: 1 } }
+    );
 
     if (!conversation) {
       return res.status(404).json({ error: 'Conversation not found' });
@@ -378,10 +380,10 @@ router.post('/clear', async (req: Request, res: Response) => {
 
     if (isEverything) {
       // Option 1: Clear all conversation messages, media in GridFS, and starred messages from DB
-      const mediaMsgs = await db.collection('messages').find({
-        conversationId: convObjId,
-        mediaKey: { $exists: true, $ne: null }
-      }).toArray();
+      const mediaMsgs = await db.collection('messages').find(
+        { conversationId: convObjId, mediaKey: { $exists: true, $ne: null } },
+        { projection: { _id: 1, mediaKey: 1 } }
+      ).toArray();
 
       const storage = getStorageProvider();
       for (const m of mediaMsgs) {
@@ -915,16 +917,27 @@ router.patch('/:messageId', requireAuth, verifyMembership, async (req: Request, 
     }
 
     const now = new Date();
+    const textToStore = validatedData.e2ee
+      ? (validatedData.text?.startsWith('[Encrypted') ? validatedData.text : '[Encrypted Message]')
+      : validatedData.text;
+
+    const updateSet: Record<string, any> = {
+      text: textToStore,
+      editedAt: now,
+      updatedAt: now
+    };
+    if (validatedData.e2ee) {
+      updateSet.e2ee = validatedData.e2ee;
+    }
+
     await db.collection('messages').updateOne(
       { _id: msgObjId },
-      { $set: { text: validatedData.text, editedAt: now, updatedAt: now } }
+      { $set: updateSet }
     );
 
     const updatedMessage = serializeMessage({
       ...existingMsg,
-      text: validatedData.text,
-      editedAt: now,
-      updatedAt: now
+      ...updateSet
     });
 
     const io = getIo();

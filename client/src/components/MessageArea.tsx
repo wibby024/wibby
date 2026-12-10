@@ -126,7 +126,7 @@ function getMediaReplySnippet(msg?: Message | null): string {
   return msg.text || '';
 }
 
-function MessageBubbleBody({
+const MessageBubbleBody = React.memo(function MessageBubbleBody({
   msg,
   isOwn,
   currentUserId,
@@ -541,9 +541,9 @@ function MessageBubbleBody({
       <span style={{ fontStyle: 'italic', opacity: 0.65, fontSize: '0.85rem' }}>Message unavailable</span>
     </div>
   );
-}
+});
 
-function IncomingMessage({ 
+const IncomingMessage = React.memo(function IncomingMessage({ 
   msg, 
   onVisible, 
   replyToMessage,
@@ -556,7 +556,7 @@ function IncomingMessage({
   onVotePoll,
   onOpenLink,
   swipeOffset
-}: { 
+}: {  
   msg: Message, 
   onVisible: (id: string) => void, 
   replyToMessage?: Message,
@@ -666,7 +666,7 @@ function IncomingMessage({
       {!msg.deletedAt && renderReactions(msg.reactions)}
     </>
   );
-}
+});
 
 
 interface MessageAreaProps {
@@ -689,16 +689,19 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [contextMenu, setContextMenu] = useState<{ msgId: string, x: number, y: number } | null>(null);
+  const contextMenuRef = useRef<{ msgId: string, x: number, y: number } | null>(null);
+  contextMenuRef.current = contextMenu;
   const [isSelectMode, setIsSelectMode] = useState(false);
   const [selectedMessages, setSelectedMessages] = useState<Set<string>>(new Set());
   const [replyingTo, setReplyingTo] = useState<{ id: string; text: string; sender: string } | null>(null);
   const [editingMessage, setEditingMessage] = useState<{ id: string; text: string } | null>(null);
-  const [swipingMessage, setSwipingMessage] = useState<{ id: string; offset: number } | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number; id: string } | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; id: string; offset: number; bubbleEl: HTMLElement | null } | null>(null);
   const isHorizontalSwipeRef = useRef<boolean | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [hoveredMessageId, setHoveredMessageId] = useState<string | null>(null);
   const [emojiPicker, setEmojiPicker] = useState<{ msgId: string, anchorRect: DOMRect, isOwn: boolean } | null>(null);
+  const emojiPickerRef = useRef<{ msgId: string, anchorRect: DOMRect, isOwn: boolean } | null>(null);
+  emojiPickerRef.current = emojiPicker;
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [selectedLightboxMsg, setSelectedLightboxMsg] = useState<Message | null>(null);
   const [selectedInfoMsg, setSelectedInfoMsg] = useState<Message | null>(null);
@@ -708,6 +711,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const [isPartnerTyping, setIsPartnerTyping] = useState(false);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const showScrollBottomRef = useRef(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const isNearBottomRef = useRef(true);
   const [hasMoreOlderMessages, setHasMoreOlderMessages] = useState(true);
@@ -738,18 +742,56 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const chatDragCounterRef = useRef<number>(0);
 
   const partnerName = resolvePartnerName(partner);
-  const partnerUid = partner?.uid || partner?.id;
+  const partnerUid = partner?.firebaseUid || partner?.uid || partner?.id;
+  const e2eeReadyRef = useRef<Promise<void>>(Promise.resolve());
 
+  // Initialize E2EE and establish ECDH session with partner before any decrypt/encrypt runs
+  useEffect(() => {
+    if (!user) return;
+    let mounted = true;
+    const initPromise = (async () => {
+      try {
+        const token = await user.getIdToken();
+        await e2eeService.init(user.uid, token);
+        if (partnerUid && mounted) {
+          await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
+        }
+      } catch (err) {
+        console.error('Failed to init E2EE session:', err);
+      }
+    })();
+    e2eeReadyRef.current = initPromise;
+    return () => {
+      mounted = false;
+    };
+  }, [user, partnerUid, partner?.e2eePublicKey]);
   const decryptMessage = useCallback(async (msg: Message): Promise<Message> => {
     if (!msg.e2ee || !msg.e2ee.ciphertext || !msg.e2ee.iv) return msg;
     const targetUid = partnerUid;
     if (!targetUid) return msg;
     try {
-      const plaintext = await e2eeService.decrypt({
+      await e2eeReadyRef.current;
+      if (!e2eeService.hasSession(targetUid) && user) {
+        const token = await user.getIdToken();
+        await e2eeService.ensureSession(targetUid, partner?.e2eePublicKey, token);
+      }
+
+      const payload = {
         ciphertext: msg.e2ee.ciphertext,
         iv: msg.e2ee.iv,
         version: msg.e2ee.version || 1
-      }, targetUid);
+      };
+      let plaintext = await e2eeService.decrypt(payload, targetUid);
+
+      // If decryption failed, try refreshing partner's latest public key once in case it rotated
+      if (!plaintext && user) {
+        const token = await user.getIdToken();
+        const refreshed = await e2eeService.ensureSession(targetUid, undefined, token, true);
+        if (refreshed) {
+          plaintext = await e2eeService.decrypt(payload, targetUid);
+        }
+      }
+
       if (plaintext) {
         if (plaintext.startsWith('{') && plaintext.endsWith('}')) {
           try {
@@ -773,48 +815,10 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       console.warn('Failed to decrypt message:', msg._id, err);
     }
     return msg;
-  }, [partnerUid]);
-
-  // Initialize E2EE and establish ECDH session with partner
-  useEffect(() => {
-    if (!user) return;
-    let mounted = true;
-    (async () => {
-      try {
-        const token = await user.getIdToken();
-        await e2eeService.init(user.uid, token);
-        if (partnerUid && mounted) {
-          await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
-          // Decrypt any loaded messages that were fetched before session was established
-          setMessages(prev => {
-            const hasEncrypted = prev.some(m => m.e2ee?.ciphertext && (!m.text || m.text.startsWith('wibby:e2ee:')));
-            if (!hasEncrypted) return prev;
-            Promise.all(prev.map(m => decryptMessage(m))).then(decrypted => {
-              if (mounted) setMessages(decrypted);
-            });
-            return prev;
-          });
-        }
-      } catch (err) {
-        console.error('Failed to init E2EE session:', err);
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, [user, partnerUid, partner?.e2eePublicKey, decryptMessage]);
+  }, [partnerUid, partner?.e2eePublicKey, user]);
 
   // Sequential send queue to prevent 1->3->2 race conditions on the network layer
   const sendQueueRef = useRef<Promise<void>>(Promise.resolve());
-
-  // O(1) indexed lookup map for instant reply-to message retrieval
-  const messageMap = useMemo(() => {
-    const map = new Map<string, Message>();
-    for (const m of messages) {
-      if (m._id) map.set(m._id, m);
-    }
-    return map;
-  }, [messages]);
 
   const sortedMessages = useMemo(() => {
     return [...messages].sort((a, b) => {
@@ -837,6 +841,21 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const visibleMessages = useMemo(() => {
     return sortedMessages.filter(msg => !user?.uid || !msg.deletedFor?.includes(user?.uid || ''));
   }, [sortedMessages, user?.uid]);
+
+  const messageMap = useMemo(() => {
+    const map = new Map<string, Message>();
+    for (const m of messages) {
+      if (m._id) map.set(m._id, m);
+    }
+    return map;
+  }, [messages]);
+
+  const pinnedMsg = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].isPinned) return messages[i];
+    }
+    return undefined;
+  }, [messages]);
 
   // Prevent browser default behavior of opening dropped files
   useEffect(() => {
@@ -920,10 +939,10 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     scrollToBottom('auto');
   }, [scrollToBottom]);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 2500);
-  };
+  }, []);
 
   const navigateToMessage = useCallback(async (targetId: string) => {
     if (!targetId || !conversationId) return;
@@ -1031,7 +1050,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     if (!user || !conversationId) return;
     try {
       const token = await user.getIdToken();
-      const url = `${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/conversations/${conversationId}/messages?limit=50`;
+      const url = `${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/conversations/${conversationId}/messages?limit=30`;
       const response = await fetch(url, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
@@ -1040,16 +1059,15 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
         const loaded = (data.messages || []).map(normalizeMessage);
         const decryptedList = await Promise.all(loaded.map(decryptMessage));
         setMessages(decryptedList);
-        setHasMoreOlderMessages(loaded.length >= 50);
+        setHasMoreOlderMessages(loaded.length >= 30);
         setIsLoadingOlderMessages(false);
         isLoadingOlderMessagesRef.current = false;
-        // Instant scroll to bottom on initial load, reinforced with RAF and timeout to ensure rendered DOM is measured
+        // Instant scroll to bottom on initial load, reinforced with RAF after layout
         scrollToBottomInstant();
         requestAnimationFrame(() => {
           scrollToBottomInstant();
         });
-        setTimeout(scrollToBottomInstant, 50);
-        setTimeout(scrollToBottomInstant, 150);
+        showScrollBottomRef.current = false;
         setShowScrollBottom(false);
         setUnreadCount(0);
         isNearBottomRef.current = true;
@@ -1330,8 +1348,11 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       }));
     };
 
-    const handleUpdate = (updatedMessage: any) => {
-      const normalized = normalizeMessage(updatedMessage);
+    const handleUpdate = async (updatedMessage: any) => {
+      let normalized = normalizeMessage(updatedMessage);
+      if (normalized.e2ee) {
+        normalized = await decryptMessage(normalized);
+      }
       setMessages(prev => prev.map(m => 
         m._id === normalized._id ? normalized : m
       ));
@@ -1450,7 +1471,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
         clearTimeout(typingTimeoutRef.current);
       }
     };
-  }, [socket, conversationId, user?.uid, scrollToBottom]);
+  }, [socket, conversationId, user?.uid, scrollToBottom, decryptMessage]);
 
   const handleMessageVisible = useCallback((msgId: string) => {
     if (socket && conversationId) {
@@ -1516,7 +1537,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     };
   }, [activeLiveMsgIdsKey, socket, user?.uid, conversationId]);
 
-  const handleStopLiveLocation = async (messageId: string) => {
+  const handleStopLiveLocation = useCallback(async (messageId: string) => {
     try {
       if (socket) {
         socket.emit('location:live_stop', { conversationId, messageId });
@@ -1536,7 +1557,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     } catch (err) {
       console.error('Failed to stop live location:', err);
     }
-  };
+  }, [socket, user, conversationId]);
 
   const handleTyping = useCallback((isTyping: boolean) => {
     if (socket && conversationId) {
@@ -1554,41 +1575,46 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
 
     let e2eeData: { ciphertext: string; iv: string; version: number } | undefined;
 
-    // Strict E2EE: Partner key agreement check
-    if (partnerUid) {
-      if (!e2eeService.hasSession(partnerUid)) {
-        try {
-          const token = await user.getIdToken();
-          await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
-        } catch (err) {
-          console.warn('[E2EE] Key exchange check error:', err);
+    // Strict E2EE: Always require partnerUid and ECDH+AES-GCM encryption. Never fall back to plaintext.
+    if (!partnerUid) {
+      showToast('Message blocked: Partner key is unavailable for E2EE.');
+      throw new Error('E2EE partner unavailable');
+    }
+
+    await e2eeReadyRef.current;
+    if (!e2eeService.hasSession(partnerUid)) {
+      try {
+        const token = await user.getIdToken();
+        await e2eeService.init(user.uid, token);
+        await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
+      } catch (err) {
+        console.warn('[E2EE] Key exchange check error:', err);
+      }
+    }
+
+    if (e2eeService.hasSession(partnerUid)) {
+      try {
+        // If mediaProps are attached, encrypt metadata alongside text
+        const payloadToEncrypt = mediaProps?.fileName ? JSON.stringify({
+          text,
+          fileName: mediaProps.fileName,
+          fileSize: mediaProps.fileSize,
+          mimeType: mediaProps.mimeType
+        }) : text;
+
+        const enc = await e2eeService.encrypt(payloadToEncrypt, partnerUid);
+        if (enc) {
+          e2eeData = { ...enc, version: 1 };
         }
+      } catch (err) {
+        console.error('[E2EE] Encryption failed:', err);
       }
+    }
 
-      if (e2eeService.hasSession(partnerUid)) {
-        try {
-          // If mediaProps are attached, encrypt metadata alongside text
-          const payloadToEncrypt = mediaProps?.fileName ? JSON.stringify({
-            text,
-            fileName: mediaProps.fileName,
-            fileSize: mediaProps.fileSize,
-            mimeType: mediaProps.mimeType
-          }) : text;
-
-          const enc = await e2eeService.encrypt(payloadToEncrypt, partnerUid);
-          if (enc) {
-            e2eeData = { ...enc, version: 1 };
-          }
-        } catch (err) {
-          console.error('[E2EE] Encryption failed:', err);
-        }
-      }
-
-      // CRITICAL: Block sending if E2EE encryption failed or partner key is missing. NEVER silently fall back to plaintext.
-      if (!e2eeData) {
-        showToast('Message blocked: E2EE key for partner is unavailable. Plaintext fallback is disabled.');
-        throw new Error('E2EE key unavailable');
-      }
+    // CRITICAL: Block sending if E2EE encryption failed or partner key is missing. NEVER silently fall back to plaintext.
+    if (!e2eeData) {
+      showToast('Message blocked: E2EE key for partner is unavailable. Plaintext fallback is disabled.');
+      throw new Error('E2EE key unavailable');
     }
 
     const replyTargetId = explicitReplyToMessageId || (replyingTo ? replyingTo.id : undefined);
@@ -1690,43 +1716,48 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
 
     let e2eeData: { ciphertext: string; iv: string; version: number } | undefined;
 
-    // Strict E2EE for special/GIF messages
-    if (partnerUid) {
-      if (!e2eeService.hasSession(partnerUid)) {
-        try {
-          const token = await user.getIdToken();
-          await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
-        } catch (err) {
-          console.warn('[E2EE] Key exchange check error:', err);
-        }
-      }
+    // Strict E2EE for special/GIF messages (never silently fall back to plaintext)
+    if (!partnerUid) {
+      showToast('Message blocked: Partner key is unavailable for E2EE.');
+      return;
+    }
 
-      if (e2eeService.hasSession(partnerUid)) {
-        try {
-          const encPayload = JSON.stringify({
-            type: specialData.type,
-            text: specialData.text || '',
-            gifUrl: specialData.gifUrl || specialData.mediaUrl,
-            fileName: specialData.fileName,
-            poll: specialData.poll,
-            location: specialData.location,
-            contact: specialData.contact,
-            sticker: specialData.sticker
-          });
-          const enc = await e2eeService.encrypt(encPayload, partnerUid);
-          if (enc) {
-            e2eeData = { ...enc, version: 1 };
-          }
-        } catch (err) {
-          console.error('[E2EE] Special payload encryption failed:', err);
-        }
+    await e2eeReadyRef.current;
+    if (!e2eeService.hasSession(partnerUid)) {
+      try {
+        const token = await user.getIdToken();
+        await e2eeService.init(user.uid, token);
+        await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
+      } catch (err) {
+        console.warn('[E2EE] Key exchange check error:', err);
       }
+    }
 
-      // Block sending if E2EE encryption failed
-      if (!e2eeData) {
-        showToast('Message blocked: E2EE key for partner is unavailable. Plaintext fallback is disabled.');
-        return;
+    if (e2eeService.hasSession(partnerUid)) {
+      try {
+        const encPayload = JSON.stringify({
+          type: specialData.type,
+          text: specialData.text || '',
+          gifUrl: specialData.gifUrl || specialData.mediaUrl,
+          fileName: specialData.fileName,
+          poll: specialData.poll,
+          location: specialData.location,
+          contact: specialData.contact,
+          sticker: specialData.sticker
+        });
+        const enc = await e2eeService.encrypt(encPayload, partnerUid);
+        if (enc) {
+          e2eeData = { ...enc, version: 1 };
+        }
+      } catch (err) {
+        console.error('[E2EE] Special payload encryption failed:', err);
       }
+    }
+
+    // Block sending if E2EE encryption failed
+    if (!e2eeData) {
+      showToast('Message blocked: E2EE key for partner is unavailable. Plaintext fallback is disabled.');
+      return;
     }
 
     const replyTargetId = replyingTo?.id;
@@ -1764,29 +1795,39 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       try {
         const token = await user.getIdToken();
         const url = `${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/conversations/${conversationId}/messages`;
+        const isStructuredServerFeature = specialData.type === 'poll' || specialData.type === 'location';
+        const requestBody: Record<string, any> = {
+          type: specialData.type,
+          text: `[Encrypted ${specialData.type.toUpperCase()}]`,
+          e2ee: e2eeData,
+          fileName: specialData.fileName,
+          mimeType: specialData.mimeType,
+          clientMessageId: tempId,
+          clientCreatedAt: tempMsg.createdAt,
+          replyToMessageId: replyTargetId
+        };
+        if (isStructuredServerFeature) {
+          if (specialData.poll) requestBody.poll = specialData.poll;
+          if (specialData.location) requestBody.location = specialData.location;
+        }
         const res = await fetch(url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${token}`
           },
-          body: JSON.stringify({
-            ...specialData,
-            text: e2eeData ? `[Encrypted ${specialData.type.toUpperCase()}]` : specialData.text,
-            e2ee: e2eeData,
-            clientMessageId: tempId,
-            clientCreatedAt: tempMsg.createdAt,
-            replyToMessageId: replyTargetId
-          })
+          body: JSON.stringify(requestBody)
         });
 
         if (!res.ok) throw new Error('Failed to send special message');
         const data = await res.json();
         const normalized = normalizeMessage(data.message);
-        if (e2eeData) {
-          normalized.text = specialData.text;
-          normalized.gifUrl = specialData.gifUrl || specialData.mediaUrl;
-        }
+        normalized.text = specialData.text;
+        normalized.gifUrl = specialData.gifUrl || specialData.mediaUrl;
+        normalized.contact = specialData.contact || normalized.contact;
+        normalized.sticker = specialData.sticker || normalized.sticker;
+        normalized.poll = specialData.poll || normalized.poll;
+        normalized.location = specialData.location || normalized.location;
         setMessages(prev => prev.map(m => m.clientMessageId === tempId || m._id === tempId ? normalized : m));
       } catch (err) {
         console.error('Special send error:', err);
@@ -1797,7 +1838,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     return sendQueueRef.current;
   };
 
-  const handleVotePoll = async (msgId: string, optionIndex: number) => {
+  const handleVotePoll = useCallback(async (msgId: string, optionIndex: number) => {
     if (!user || !conversationId) return;
     try {
       const token = await user.getIdToken();
@@ -1819,7 +1860,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     } catch (err) {
       console.error('Poll vote error:', err);
     }
-  };
+  }, [user, conversationId]);
 
   const handleToggleStar = async (msgId: string) => {
     if (!user || !conversationId) return;
@@ -1859,8 +1900,11 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     }
   };
 
-  const handleMediaSent = useCallback((rawMediaMsg: any) => {
-    const newMediaMsg = normalizeMessage(rawMediaMsg);
+  const handleMediaSent = useCallback(async (rawMediaMsg: any) => {
+    let newMediaMsg = normalizeMessage(rawMediaMsg);
+    if (newMediaMsg.e2ee && newMediaMsg.text?.startsWith('[Encrypted')) {
+      newMediaMsg = await decryptMessage(newMediaMsg);
+    }
     setMessages(prev => {
       if (prev.some(m => m._id === newMediaMsg._id)) return prev;
       if (newMediaMsg.clientMessageId) {
@@ -1876,11 +1920,12 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       }
       return [...prev, newMediaMsg];
     });
+    showScrollBottomRef.current = false;
     setShowScrollBottom(false);
     setUnreadCount(0);
     isNearBottomRef.current = true;
     setTimeout(() => scrollToBottom('smooth'), 50);
-  }, [scrollToBottom]);
+  }, [scrollToBottom, decryptMessage]);
 
   const handleRetry = async (msg: Message) => {
     setMessages(prev => prev.filter(m => m._id !== msg._id));
@@ -1900,7 +1945,15 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     ).catch(() => {});
   };
 
-  const handleDownloadFile = async (msg: Message) => {
+  const handleImageClick = useCallback((m: Message) => {
+    setSelectedLightboxMsg(m);
+  }, []);
+
+  const handleOpenLink = useCallback((url: string, title?: string) => {
+    setLinkPlayer({ url, title });
+  }, []);
+
+  const handleDownloadFile = useCallback(async (msg: Message) => {
     if (!msg.mediaUrl) return;
     try {
       await downloadMediaFile(conversationId, msg.mediaUrl, msg.fileName || 'download');
@@ -1908,24 +1961,40 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       console.error('Download error:', err);
       showToast('Failed to download file');
     }
-  };
+  }, [conversationId]);
 
   const handleEditSubmit = async (msgId: string, newText: string) => {
     if (!user || !conversationId) return;
+    if (!partnerUid) {
+      showToast('Edit blocked: Partner E2EE key unavailable.');
+      return;
+    }
+
+    await e2eeReadyRef.current;
+    const token = await user.getIdToken();
+    if (!e2eeService.hasSession(partnerUid)) {
+      await e2eeService.init(user.uid, token);
+      await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, token);
+    }
+
+    const enc = await e2eeService.encrypt(newText, partnerUid);
+    if (!enc) {
+      showToast('Edit blocked: E2EE encryption failed.');
+      return;
+    }
 
     setMessages(prev => prev.map(m => 
-      m._id === msgId ? { ...m, text: newText } : m
+      m._id === msgId ? { ...m, text: newText, e2ee: enc } : m
     ));
 
     try {
-      const token = await user.getIdToken();
       await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/conversations/${conversationId}/messages/${msgId}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ text: newText })
+        body: JSON.stringify({ text: '[Encrypted Message]', e2ee: enc })
       });
     } catch (err) {
       console.error('Edit error:', err);
@@ -1998,9 +2067,8 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   }, []);
 
   const handleScroll = useCallback(() => {
-    if (contextMenu) closeContextMenu();
-    if (emojiPicker) setEmojiPicker(null);
-    setHoveredMessageId(null);
+    if (contextMenuRef.current) closeContextMenu();
+    if (emojiPickerRef.current) setEmojiPicker(null);
 
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -2016,12 +2084,16 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     isNearBottomRef.current = isNearBottom;
 
     if (isNearBottom) {
-      setShowScrollBottom(false);
-      setUnreadCount(0);
-    } else {
+      if (showScrollBottomRef.current) {
+        showScrollBottomRef.current = false;
+        setShowScrollBottom(false);
+      }
+      setUnreadCount(prev => (prev !== 0 ? 0 : prev));
+    } else if (!showScrollBottomRef.current) {
+      showScrollBottomRef.current = true;
       setShowScrollBottom(true);
     }
-  }, [contextMenu, emojiPicker, closeContextMenu, hasMoreOlderMessages, loadOlderMessages]);
+  }, [closeContextMenu, hasMoreOlderMessages, loadOlderMessages]);
 
   const handleJumpToLatest = useCallback(() => {
     isNearBottomRef.current = true;
@@ -2224,7 +2296,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     });
   };
 
-  const renderReactions = (reactions?: { senderId: string; emoji: string }[]) => {
+  const renderReactions = useCallback((reactions?: { senderId: string; emoji: string }[]) => {
     if (!reactions || reactions.length === 0) return null;
     
     const counts = reactions.reduce((acc, r) => {
@@ -2241,7 +2313,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
         ))}
       </div>
     );
-  };
+  }, []);
 
   if (loading) {
     return (
@@ -2267,8 +2339,6 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       </div>
     );
   };
-
-  const pinnedMsg = messages.slice().reverse().find(m => m.isPinned);
 
 
 
@@ -2388,7 +2458,8 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
               const handleTouchStart = (msgId: string, e: React.TouchEvent) => {
                 if (isSelectMode) return;
                 const touch = e.touches[0];
-                touchStartRef.current = { x: touch.clientX, y: touch.clientY, id: msgId };
+                const bubbleEl = (e.currentTarget as HTMLElement).querySelector('.message-bubble') as HTMLElement | null;
+                touchStartRef.current = { x: touch.clientX, y: touch.clientY, id: msgId, offset: 0, bubbleEl };
                 isHorizontalSwipeRef.current = null;
                 longPressTimer.current = setTimeout(() => {
                   setHoveredMessageId(msgId);
@@ -2428,24 +2499,33 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                 } else {
                   if (diffX < 0) clampedOffset = Math.max(diffX * 0.75, -75);
                 }
-                setSwipingMessage({ id: msgId, offset: clampedOffset });
+                touchStartRef.current.offset = clampedOffset;
+                if (touchStartRef.current.bubbleEl) {
+                  touchStartRef.current.bubbleEl.style.transition = 'none';
+                  touchStartRef.current.bubbleEl.style.transform = `translateX(${clampedOffset}px)`;
+                }
               };
 
               const handleTouchEnd = (msgId: string, isOwnMsg: boolean) => {
                 if (longPressTimer.current) clearTimeout(longPressTimer.current);
-                if (touchStartRef.current?.id === msgId && isHorizontalSwipeRef.current) {
-                  const offset = swipingMessage?.id === msgId ? swipingMessage.offset : 0;
-                  const thresholdMet = !isOwnMsg ? offset >= 45 : offset <= -45;
-                  if (thresholdMet) {
-                    if (window.navigator?.vibrate) {
-                      try { window.navigator.vibrate(20); } catch {}
+                if (touchStartRef.current?.id === msgId) {
+                  if (touchStartRef.current.bubbleEl) {
+                    touchStartRef.current.bubbleEl.style.transition = 'transform 0.2s cubic-bezier(0.2, 0, 0, 1)';
+                    touchStartRef.current.bubbleEl.style.transform = '';
+                  }
+                  if (isHorizontalSwipeRef.current) {
+                    const offset = touchStartRef.current.offset;
+                    const thresholdMet = !isOwnMsg ? offset >= 45 : offset <= -45;
+                    if (thresholdMet) {
+                      if (window.navigator?.vibrate) {
+                        try { window.navigator.vibrate(20); } catch {}
+                      }
+                      handleReplyClick(msgId);
                     }
-                    handleReplyClick(msgId);
                   }
                 }
                 touchStartRef.current = null;
                 isHorizontalSwipeRef.current = null;
-                setSwipingMessage(null);
               };
 
               const messageWrapperProps = {
@@ -2487,27 +2567,12 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
 
               const isStarred = Boolean(user?.uid && msg.starredBy?.includes(user.uid));
               const isSticker = Boolean(msg.type === 'sticker' || msg.sticker);
-              const isSwipingThis = swipingMessage?.id === msg._id;
+              const replyTargetMsg = msg.replyToMessageId ? messageMap.get(msg.replyToMessageId) : undefined;
 
               const content = isOwn ? (
                 <div key={msg._id} {...messageWrapperProps}>
-                  {isSwipingThis && swipingMessage.offset < -8 && (
-                    <div 
-                      className="message-swipe-indicator own-reply"
-                      style={{
-                        opacity: Math.min(1, Math.abs(swipingMessage.offset) / 45),
-                        transform: `translateY(-50%) scale(${Math.min(1.15, 0.5 + (Math.abs(swipingMessage.offset) / 60))})`
-                      }}
-                    >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline points="9 17 4 12 9 7" />
-                        <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
-                      </svg>
-                    </div>
-                  )}
                   <div 
                     className={`message-bubble ${msg.deletedAt ? 'deleted' : ''} ${isSticker ? 'is-sticker-bubble' : ''}`}
-                    style={isSwipingThis ? { transform: `translateX(${swipingMessage.offset}px)`, transition: 'none' } : undefined}
                   >
                     {msg.deletedAt ? (
                       <div className="message-row">
@@ -2551,17 +2616,10 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                             }}
                           >
                             <span className="reply-sender">
-                              {(() => {
-                                const target = msg.replyToMessageId ? messageMap.get(msg.replyToMessageId) : undefined;
-                                if (!target) return 'Original message';
-                                return target.senderId === user?.uid ? 'You' : (partnerName || 'Them');
-                              })()}
+                              {!replyTargetMsg ? 'Original message' : (replyTargetMsg.senderId === user?.uid ? 'You' : (partnerName || 'Them'))}
                             </span>
                             <span className="reply-text">
-                              {(() => {
-                                const target = msg.replyToMessageId ? messageMap.get(msg.replyToMessageId) : undefined;
-                                return getMediaReplySnippet(target);
-                              })()}
+                              {getMediaReplySnippet(replyTargetMsg)}
                             </span>
                           </div>
                         )}
@@ -2570,10 +2628,10 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                             msg={msg}
                             isOwn={msg.senderId === user?.uid}
                             currentUserId={user?.uid}
-                            onImageClick={(m) => setSelectedLightboxMsg(m)}
+                            onImageClick={handleImageClick}
                             onDownloadFile={handleDownloadFile}
                             onVotePoll={handleVotePoll}
-                            onOpenLink={(url, title) => setLinkPlayer({ url, title })}
+                            onOpenLink={handleOpenLink}
                             onStopLiveLocation={handleStopLiveLocation}
                           />
                           <div className="message-meta">
@@ -2598,34 +2656,19 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                 </div>
               ) : (
                 <div key={msg._id} {...messageWrapperProps}>
-                  {isSwipingThis && swipingMessage.offset > 8 && (
-                    <div 
-                      className="message-swipe-indicator partner-reply"
-                      style={{
-                        opacity: Math.min(1, Math.abs(swipingMessage.offset) / 45),
-                        transform: `translateY(-50%) scale(${Math.min(1.15, 0.5 + (Math.abs(swipingMessage.offset) / 60))})`
-                      }}
-                    >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline points="9 17 4 12 9 7" />
-                        <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
-                      </svg>
-                    </div>
-                  )}
                   {renderActionBar()}
                   <IncomingMessage 
                     msg={msg} 
                     onVisible={handleMessageVisible} 
-                    replyToMessage={msg.replyToMessageId ? messageMap.get(msg.replyToMessageId) : undefined}
+                    replyToMessage={replyTargetMsg}
                     renderReactions={renderReactions}
                     onNavigateToReply={handleNavigateToReply}
                     partnerName={partnerName}
                     currentUserId={user?.uid}
-                    onImageClick={(m) => setSelectedLightboxMsg(m)}
+                    onImageClick={handleImageClick}
                     onDownloadFile={handleDownloadFile}
                     onVotePoll={handleVotePoll}
-                    onOpenLink={(url, title) => setLinkPlayer({ url, title })}
-                    swipeOffset={isSwipingThis ? swipingMessage.offset : undefined}
+                    onOpenLink={handleOpenLink}
                   />
                 </div>
               );
@@ -2693,6 +2736,8 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       ) : (
         <MessageComposer 
           conversationId={conversationId}
+          partnerUid={partnerUid}
+          partnerPublicKey={partner?.e2eePublicKey}
           onSend={handleSend}
           onSendSpecial={handleSendSpecial}
           onMediaSent={handleMediaSent}

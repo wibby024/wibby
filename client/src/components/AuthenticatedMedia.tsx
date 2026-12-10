@@ -9,7 +9,7 @@ interface AuthenticatedImageProps extends React.ImgHTMLAttributes<HTMLImageEleme
   onLoaded?: () => void;
 }
 
-export function AuthenticatedImage({
+export const AuthenticatedImage = React.memo(function AuthenticatedImage({
   conversationId,
   mediaUrl,
   fallbackAlt = 'Photo',
@@ -105,6 +105,8 @@ export function AuthenticatedImage({
           {...restProps}
           src={blobUrl}
           alt={alt || fallbackAlt}
+          loading="lazy"
+          decoding="async"
           className={`auth-image-content ${isLoading ? 'hidden' : 'visible'}`}
           onLoad={() => {
             setIsLoading(false);
@@ -118,7 +120,7 @@ export function AuthenticatedImage({
       )}
     </div>
   );
-}
+});
 
 interface AuthenticatedVideoProps extends React.VideoHTMLAttributes<HTMLVideoElement> {
   conversationId: string;
@@ -126,7 +128,7 @@ interface AuthenticatedVideoProps extends React.VideoHTMLAttributes<HTMLVideoEle
   fileName?: string;
 }
 
-export function AuthenticatedVideo({
+export const AuthenticatedVideo = React.memo(function AuthenticatedVideo({
   conversationId,
   mediaUrl,
   fileName,
@@ -296,4 +298,4 @@ export function AuthenticatedVideo({
       )}
     </div>
   );
-}
+});

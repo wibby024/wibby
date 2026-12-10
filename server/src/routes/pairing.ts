@@ -194,9 +194,10 @@ router.get('/status', requireAuth, statusLimiter, async (req: Request, res: Resp
   const db = getDb();
 
   try {
-    const conversation = await db.collection('conversations').findOne({
-      members: user.uid
-    });
+    const conversation = await db.collection('conversations').findOne(
+      { members: user.uid },
+      { projection: { _id: 1, members: 1, themeFamily: 1 } }
+    );
 
     if (!conversation) {
       const activeCode = await db.collection('pairingCodes').findOne({
@@ -213,8 +214,21 @@ router.get('/status', requireAuth, statusLimiter, async (req: Request, res: Resp
     }
 
     const partnerUid = conversation.members.find((uid: string) => uid !== user.uid);
-    
-    let partner = partnerUid ? await db.collection('users').findOne({ firebaseUid: partnerUid }) : null;
+    const partnerProjection = {
+      _id: 1,
+      firebaseUid: 1,
+      username: 1,
+      email: 1,
+      displayName: 1,
+      display_name: 1,
+      avatarUrl: 1,
+      bio: 1,
+      customStatus: 1,
+      online: 1,
+      lastSeen: 1,
+      e2eePublicKey: 1
+    };
+    let partner = partnerUid ? await db.collection('users').findOne({ firebaseUid: partnerUid }, { projection: partnerProjection }) : null;
 
     const isBadValue = (val: any): boolean => {
       if (!val || typeof val !== 'string') return true;
@@ -338,7 +352,6 @@ router.get('/status', requireAuth, statusLimiter, async (req: Request, res: Resp
     const isOnline = isUserOnline(partnerUid) || !!partner?.online;
 
     const formattedPartner = {
-      ...(partner || {}),
       firebaseUid: partnerUid,
       online: isOnline,
       email: partnerEmail,

@@ -54,6 +54,8 @@
   gap: 4px;
   position: relative;
   margin-bottom: 2px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
 }
 
 .message-wrapper.group-last,

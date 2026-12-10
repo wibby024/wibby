@@ -1,17 +1,26 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { ObjectId } from 'mongodb';
 import { requireAuth } from '../middleware/auth.js';
 import { getDb } from '../lib/mongodb.js';
 import { getIo } from '../socket/index.js';
 import { getStorageProvider } from '../services/storage/index.js';
-import { MEDIA_LIMITS, determineMediaType, validateFileSize, sanitizeFileName } from '../config/media.js';
+import { MEDIA_LIMITS, determineMediaType, sanitizeFileName } from '../config/media.js';
 
 const router = Router({ mergeParams: true });
 
+const storyUploadDir = path.join(os.tmpdir(), 'wibby-uploads');
+fs.mkdirSync(storyUploadDir, { recursive: true });
+
 const upload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, storyUploadDir),
+    filename: (_req, _file, cb) => cb(null, `${crypto.randomUUID()}.tmp`)
+  }),
   limits: {
     fileSize: MEDIA_LIMITS.MAX_VIDEO_SIZE,
     files: 1
@@ -99,6 +108,7 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
   const db = getDb();
   const storage = getStorageProvider();
   let uploadedKey: string | null = null;
+  const tempFilePath = req.file?.path;
 
   try {
     const now = new Date();
@@ -123,7 +133,7 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
     }
 
     if (req.file) {
-      const { originalname, mimetype, size, buffer } = req.file;
+      const { originalname, mimetype } = req.file;
       const detectedType = determineMediaType(mimetype, originalname);
       if (detectedType !== 'image' && detectedType !== 'video') {
         return res.status(400).json({ error: 'Stories only support images and videos' });
@@ -136,11 +146,26 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
       const randomUuid = crypto.randomUUID();
       storageKey = `${conversationId}/${year}/${month}/story-${randomUuid}-${sanitizedName}`;
 
-      await storage.upload(buffer, storageKey, mimetype, {
-        conversationId,
-        senderId: user.uid,
-        story: 'true'
-      });
+      if (storage.uploadFile && tempFilePath) {
+        await storage.uploadFile(tempFilePath, storageKey, mimetype, {
+          conversationId,
+          senderId: user.uid,
+          story: 'true'
+        });
+      } else if (tempFilePath) {
+        const buf = await fs.promises.readFile(tempFilePath);
+        await storage.upload(buf, storageKey, mimetype, {
+          conversationId,
+          senderId: user.uid,
+          story: 'true'
+        });
+      } else {
+        await storage.upload(req.file.buffer, storageKey, mimetype, {
+          conversationId,
+          senderId: user.uid,
+          story: 'true'
+        });
+      }
       uploadedKey = storageKey;
       mediaKey = storageKey;
       mediaUrl = `/api/conversations/${conversationId}/media/${storageKey}`;
@@ -189,6 +214,10 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
       storage.delete(uploadedKey).catch(() => {});
     }
     res.status(500).json({ error: error.message || 'Failed to create story' });
+  } finally {
+    if (tempFilePath) {
+      fs.promises.unlink(tempFilePath).catch(() => {});
+    }
   }
 });
 

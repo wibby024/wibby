@@ -121,26 +121,22 @@ export function initializeSocket(httpServer: HttpServer) {
     // Register Mini-Game Handlers (Req 21)
     registerGameHandlers(io, socket, userSockets);
 
-    // Auto-join all conversation rooms for this user upon connection to prevent race conditions
-    (async () => {
-      try {
-        const db = getDb();
-        const userConversations = await db.collection('conversations').find({ members: uid }).toArray();
-        for (const conv of userConversations) {
-          const roomName = `conversation:${conv._id.toString()}`;
-          socket.join(roomName);
-          console.log(`[WIBBY SOCKET] Auto-joined socket ${socket.id} (user ${uid}) to room ${roomName}`);
-        }
-      } catch (e) {
-        console.error('[WIBBY SOCKET] Auto-join error:', e);
-      }
-    })();
+    // Single DB lookup for this user's conversations on connect (reused for auto-join, presence sync, and online broadcast)
+    let cachedUserConversations: Array<{ _id: ObjectId; members: string[] }> | null = null;
+    const getUserConversations = async () => {
+      if (cachedUserConversations !== null) return cachedUserConversations;
+      const db = getDb();
+      cachedUserConversations = await db.collection('conversations')
+        .find({ members: uid }, { projection: { _id: 1, members: 1 } })
+        .toArray() as Array<{ _id: ObjectId; members: string[] }>;
+      return cachedUserConversations;
+    };
 
     // Bi-directional presence synchronization
-    const sendPartnerPresence = async () => {
+    const sendPartnerPresence = async (conversationsList?: Array<{ _id: ObjectId; members: string[] }>) => {
       try {
         const db = getDb();
-        const conversations = await db.collection('conversations').find({ members: uid }).toArray();
+        const conversations = conversationsList ?? await getUserConversations();
         for (const conv of conversations) {
           const partnerUid = conv.members.find((m: string) => m !== uid);
           if (partnerUid) {
@@ -167,27 +163,25 @@ export function initializeSocket(httpServer: HttpServer) {
       }
     };
 
-    // Immediately sync presence upon connection
-    sendPartnerPresence();
+    // Auto-join rooms, sync initial presence, and mark online in a single async pass
+    (async () => {
+      try {
+        const userConversations = await getUserConversations();
+        for (const conv of userConversations) {
+          const roomName = `conversation:${conv._id.toString()}`;
+          socket.join(roomName);
+        }
 
-    // Listen for explicit presence requests from client
-    socket.on('presence:request', () => {
-      sendPartnerPresence();
-    });
+        await sendPartnerPresence(userConversations);
 
-    if (wasOffline) {
-      // User just came online (run async in background so listeners attach synchronously)
-      (async () => {
-        try {
+        if (wasOffline) {
           const db = getDb();
           await db.collection('users').updateOne(
             { firebaseUid: uid },
             { $set: { online: true } }
           );
 
-          // Notify active conversation rooms and user rooms
-          const conversations = await db.collection('conversations').find({ members: uid }).toArray();
-          for (const conv of conversations) {
+          for (const conv of userConversations) {
             io.to(`conversation:${conv._id.toString()}`).emit('presence:update', {
               uid,
               online: true
@@ -201,18 +195,25 @@ export function initializeSocket(httpServer: HttpServer) {
               }
             }
           }
-        } catch (err) {
-          console.error('Error setting user online:', err);
         }
-      })();
-    }
+      } catch (e) {
+        console.error('[WIBBY SOCKET] Connect bootstrap error:', e);
+      }
+    })();
+
+    // Listen for explicit presence requests from client (invalidate cache in case pairing happened after connect)
+    socket.on('presence:request', () => {
+      cachedUserConversations = null;
+      sendPartnerPresence();
+    });
 
     socket.on('join_conversation', async (conversationId: string) => {
       try {
         const db = getDb();
-        const conversation = await db.collection('conversations').findOne({
-          _id: new ObjectId(conversationId)
-        });
+        const conversation = await db.collection('conversations').findOne(
+          { _id: new ObjectId(conversationId) },
+          { projection: { _id: 1, members: 1 } }
+        );
 
         if (!conversation) {
           return socket.emit('error', { message: 'Conversation not found' });
@@ -288,7 +289,10 @@ export function initializeSocket(httpServer: HttpServer) {
       try {
         if (!data?.conversationId || !data?.themeFamily) return;
         const db = getDb();
-        const conv = await db.collection('conversations').findOne({ _id: new ObjectId(data.conversationId) });
+        const conv = await db.collection('conversations').findOne(
+          { _id: new ObjectId(data.conversationId) },
+          { projection: { _id: 1, members: 1 } }
+        );
         if (!conv || !conv.members.includes(uid)) return;
 
         await db.collection('conversations').updateOne(
@@ -315,9 +319,10 @@ export function initializeSocket(httpServer: HttpServer) {
         if (!data?.conversationId) return;
         
         const db = getDb();
-        const conversation = await db.collection('conversations').findOne({
-          _id: new ObjectId(data.conversationId)
-        });
+        const conversation = await db.collection('conversations').findOne(
+          { _id: new ObjectId(data.conversationId) },
+          { projection: { _id: 1, members: 1 } }
+        );
         if (!conversation || !conversation.members.includes(uid)) return;
 
         activeTypingConversations.add(data.conversationId);
@@ -439,7 +444,9 @@ export function initializeSocket(httpServer: HttpServer) {
             );
 
             // Notify active conversation rooms and user rooms
-            const conversations = await db.collection('conversations').find({ members: uid }).toArray();
+            const conversations = await db.collection('conversations')
+              .find({ members: uid }, { projection: { _id: 1, members: 1 } })
+              .toArray();
             for (const conv of conversations) {
               io.to(`conversation:${conv._id.toString()}`).emit('presence:update', {
                 uid,

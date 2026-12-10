@@ -18,6 +18,12 @@ export default function AuthPage() {
     }
   }, [isPasswordRecovery])
 
+  // Non-blocking warm-up ping so Render free-tier backend wakes up while user enters credentials
+  useEffect(() => {
+    const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000'
+    fetch(`${apiUrl}/health`, { method: 'GET', keepalive: true }).catch(() => {})
+  }, [])
+
   const handleResetComplete = () => {
     clearPasswordRecovery()
     setMode('login')

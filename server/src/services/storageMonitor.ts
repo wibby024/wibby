@@ -180,9 +180,13 @@ export async function runSafeTemporaryCleanup(): Promise<{
     const activeFileIds = await filesCollection.find({}, { projection: { _id: 1 } }).toArray();
     const idSet = new Set(activeFileIds.map(f => f._id.toString()));
 
-    // Find chunks whose files_id is not in activeFileIds
+    // Find chunks whose files_id is not in activeFileIds (project only _id to avoid loading 255KB binary data buffers into RAM)
     const orphanedChunks = await chunksCollection
-      .find({ files_id: { $nin: Array.from(activeFileIds.map(f => f._id)) } })
+      .find(
+        { files_id: { $nin: Array.from(activeFileIds.map(f => f._id)) } },
+        { projection: { _id: 1 } }
+      )
+      .limit(500)
       .toArray();
 
     if (orphanedChunks.length > 0) {

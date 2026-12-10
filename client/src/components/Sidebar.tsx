@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { resolvePartnerName } from '../utils/partnerName';
 import WibbyLogo from './WibbyLogo';
@@ -26,7 +26,7 @@ interface SidebarProps {
   onOpenMedia?: () => void;
 }
 
-export default function Sidebar({ 
+export default React.memo(function Sidebar({ 
   isOpen, 
   onClose, 
   isPaired, 
@@ -306,5 +306,5 @@ export default function Sidebar({
       )}
     </>
   );
-}
+});
 

@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
+import type { Response } from 'express';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,6 +24,13 @@ export interface StorageStreamResult {
 export interface StorageProvider {
   upload(
     fileBuffer: Buffer,
+    key: string,
+    mimeType: string,
+    metadata?: Record<string, any>
+  ): Promise<UploadResult>;
+
+  uploadFile?(
+    filePath: string,
     key: string,
     mimeType: string,
     metadata?: Record<string, any>
@@ -73,6 +82,29 @@ export class LocalStorageProvider implements StorageProvider {
     }
 
     await fs.promises.writeFile(fullPath, fileBuffer);
+    const stats = await fs.promises.stat(fullPath);
+
+    return {
+      url: `/api/conversations/media/${key}`,
+      key,
+      size: stats.size,
+      mimeType
+    };
+  }
+
+  async uploadFile(
+    filePath: string,
+    key: string,
+    mimeType: string,
+    _metadata?: Record<string, any>
+  ): Promise<UploadResult> {
+    const fullPath = this.getSafeFilePath(key);
+    const dir = path.dirname(fullPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    await pipeline(fs.createReadStream(filePath), fs.createWriteStream(fullPath));
     const stats = await fs.promises.stat(fullPath);
 
     return {
@@ -231,10 +263,46 @@ export class GridFSStorageProvider implements StorageProvider {
     });
   }
 
+  async uploadFile(
+    filePath: string,
+    key: string,
+    mimeType: string,
+    metadata?: Record<string, any>
+  ): Promise<UploadResult> {
+    const bucket = this.getBucket();
+
+    try {
+      const existing = await bucket.find({ filename: key }).limit(5).toArray();
+      for (const doc of existing) {
+        await bucket.delete(doc._id);
+      }
+    } catch {
+      // Ignore cleanup error if not found
+    }
+
+    const stats = await fs.promises.stat(filePath);
+    const uploadStream = bucket.openUploadStream(key, {
+      metadata: {
+        mimeType,
+        ...metadata,
+        uploadedAt: new Date()
+      }
+    });
+
+    await pipeline(fs.createReadStream(filePath), uploadStream);
+
+    return {
+      url: `/api/conversations/media/${key}`,
+      key,
+      size: stats.size,
+      mimeType
+    };
+  }
+
   async delete(key: string): Promise<void> {
     try {
       const bucket = this.getBucket();
-      const files = await bucket.find({ filename: key }).toArray();
+      const files = await bucket.find({ filename: key }).limit(5).toArray();
       for (const file of files) {
         await bucket.delete(file._id);
       }
@@ -245,7 +313,7 @@ export class GridFSStorageProvider implements StorageProvider {
 
   async getStream(key: string): Promise<StorageStreamResult> {
     const bucket = this.getBucket();
-    const files = await bucket.find({ filename: key }).toArray();
+    const files = await bucket.find({ filename: key }).limit(1).toArray();
     if (!files || files.length === 0) {
       throw new Error('File not found');
     }
@@ -289,5 +357,31 @@ export function getStorageProvider(): StorageProvider {
     }
   }
   return storageProviderInstance;
+}
+
+/**
+ * Safely pipes a storage read stream to an Express response, destroying the
+ * underlying stream if the client disconnects early or a stream error occurs.
+ */
+export function pipeStreamSafe(stream: NodeJS.ReadableStream, res: Response): void {
+  const readable = stream as NodeJS.ReadableStream & { destroy?: () => void };
+  const cleanup = () => {
+    if (typeof readable.destroy === 'function') {
+      readable.destroy();
+    }
+  };
+
+  res.once('close', cleanup);
+  stream.once('error', (err) => {
+    console.error('[StorageStream] Stream error:', err?.message || err);
+    cleanup();
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to stream media' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  stream.pipe(res);
 }
 

@@ -22,12 +22,35 @@ export interface EncryptedPayload {
   version: number;
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 class E2EEService {
   private keyPair: E2EEKeyPair | null = null;
+  private initializedUid: string | null = null;
+  private initPromise: Promise<string> | null = null;
   private sharedKeys = new Map<string, CryptoKey>(); // partnerUid -> AES-GCM CryptoKey
+  private partnerPubKeys = new Map<string, string>(); // partnerUid -> base64 public key used to derive shared key
 
   /**
-   * Initialize or load user's persistent ECDH key pair and optionally publish to backend
+   * Initialize or load user's persistent ECDH key pair and optionally publish to backend.
+   * Deduplicates concurrent calls for the same userUid.
    */
   async init(userUid: string, token?: string): Promise<string> {
     if (!window.crypto?.subtle) {
@@ -35,84 +58,120 @@ class E2EEService {
       return '';
     }
 
-    try {
-      let pubBase64 = '';
-      const storedPrivKey = localStorage.getItem(`${KEY_STORAGE_PREFIX}priv_${userUid}`);
-      const storedPubKey = localStorage.getItem(`${KEY_STORAGE_PREFIX}pub_${userUid}`);
+    if (this.initializedUid && this.initializedUid !== userUid) {
+      this.keyPair = null;
+      this.sharedKeys.clear();
+      this.partnerPubKeys.clear();
+      this.initPromise = null;
+    }
 
-      if (storedPrivKey && storedPubKey) {
-        const privJwk = JSON.parse(storedPrivKey);
-        const pubJwk = JSON.parse(storedPubKey);
-
-        const privateKey = await window.crypto.subtle.importKey(
-          'jwk',
-          privJwk,
-          { name: 'ECDH', namedCurve: 'P-256' },
-          true,
-          ['deriveKey', 'deriveBits']
-        );
-
-        const publicKey = await window.crypto.subtle.importKey(
-          'jwk',
-          pubJwk,
-          { name: 'ECDH', namedCurve: 'P-256' },
-          true,
-          []
-        );
-
-        const exportedPub = await window.crypto.subtle.exportKey('spki', publicKey);
-        pubBase64 = btoa(String.fromCharCode(...new Uint8Array(exportedPub)));
-
-        this.keyPair = { publicKeyBase64: pubBase64, privateKey, publicKey };
-      } else {
-        // Generate fresh ECDH P-256 Key Pair
-        const keyPair = await window.crypto.subtle.generateKey(
-          { name: 'ECDH', namedCurve: 'P-256' },
-          true,
-          ['deriveKey', 'deriveBits']
-        );
-
-        const privJwk = await window.crypto.subtle.exportKey('jwk', keyPair.privateKey);
-        const pubJwk = await window.crypto.subtle.exportKey('jwk', keyPair.publicKey);
-
-        localStorage.setItem(`${KEY_STORAGE_PREFIX}priv_${userUid}`, JSON.stringify(privJwk));
-        localStorage.setItem(`${KEY_STORAGE_PREFIX}pub_${userUid}`, JSON.stringify(pubJwk));
-
-        const exportedPub = await window.crypto.subtle.exportKey('spki', keyPair.publicKey);
-        pubBase64 = btoa(String.fromCharCode(...new Uint8Array(exportedPub)));
-
-        this.keyPair = {
-          publicKeyBase64: pubBase64,
-          privateKey: keyPair.privateKey,
-          publicKey: keyPair.publicKey
-        };
-      }
-
-      // If token provided, sync public key with backend
-      if (token && pubBase64) {
+    if (this.initializedUid === userUid && this.keyPair?.publicKeyBase64) {
+      // Ensure backend sync if token wasn't available earlier
+      if (token) {
         const syncedKey = localStorage.getItem(`${KEY_STORAGE_PREFIX}synced_${userUid}`);
-        if (syncedKey !== pubBase64) {
-          try {
-            const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
-            await fetch(`${baseUrl}/api/users/keys`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${token}`
-              },
-              body: JSON.stringify({ publicKey: pubBase64 })
-            });
-            localStorage.setItem(`${KEY_STORAGE_PREFIX}synced_${userUid}`, pubBase64);
-          } catch (syncErr) {
-            console.warn('[WIBBY E2EE] Key sync with server failed:', syncErr);
-          }
+        if (syncedKey !== this.keyPair.publicKeyBase64) {
+          await this.syncPublicKey(userUid, this.keyPair.publicKeyBase64, token);
         }
       }
+      return this.keyPair.publicKeyBase64;
+    }
 
-      return pubBase64;
-    } catch (err) {
-      console.error('[WIBBY E2EE] Init key error:', err);
-      return '';
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+
+    this.initPromise = (async () => {
+      try {
+        let pubBase64 = '';
+        const storedPrivKey = localStorage.getItem(`${KEY_STORAGE_PREFIX}priv_${userUid}`);
+        const storedPubKey = localStorage.getItem(`${KEY_STORAGE_PREFIX}pub_${userUid}`);
+
+        if (storedPrivKey && storedPubKey) {
+          const privJwk = JSON.parse(storedPrivKey);
+          const pubJwk = JSON.parse(storedPubKey);
+
+          const privateKey = await window.crypto.subtle.importKey(
+            'jwk',
+            privJwk,
+            { name: 'ECDH', namedCurve: 'P-256' },
+            true,
+            ['deriveKey', 'deriveBits']
+          );
+
+          const publicKey = await window.crypto.subtle.importKey(
+            'jwk',
+            pubJwk,
+            { name: 'ECDH', namedCurve: 'P-256' },
+            true,
+            []
+          );
+
+          const exportedPub = await window.crypto.subtle.exportKey('spki', publicKey);
+          pubBase64 = uint8ToBase64(new Uint8Array(exportedPub));
+
+          this.keyPair = { publicKeyBase64: pubBase64, privateKey, publicKey };
+        } else {
+          // Generate fresh ECDH P-256 Key Pair
+          const keyPair = await window.crypto.subtle.generateKey(
+            { name: 'ECDH', namedCurve: 'P-256' },
+            true,
+            ['deriveKey', 'deriveBits']
+          );
+
+          const privJwk = await window.crypto.subtle.exportKey('jwk', keyPair.privateKey);
+          const pubJwk = await window.crypto.subtle.exportKey('jwk', keyPair.publicKey);
+
+          localStorage.setItem(`${KEY_STORAGE_PREFIX}priv_${userUid}`, JSON.stringify(privJwk));
+          localStorage.setItem(`${KEY_STORAGE_PREFIX}pub_${userUid}`, JSON.stringify(pubJwk));
+
+          const exportedPub = await window.crypto.subtle.exportKey('spki', keyPair.publicKey);
+          pubBase64 = uint8ToBase64(new Uint8Array(exportedPub));
+
+          this.keyPair = {
+            publicKeyBase64: pubBase64,
+            privateKey: keyPair.privateKey,
+            publicKey: keyPair.publicKey
+          };
+        }
+
+        this.initializedUid = userUid;
+
+        // If token provided, sync public key with backend
+        if (token && pubBase64) {
+          const syncedKey = localStorage.getItem(`${KEY_STORAGE_PREFIX}synced_${userUid}`);
+          if (syncedKey !== pubBase64) {
+            await this.syncPublicKey(userUid, pubBase64, token);
+          }
+        }
+
+        return pubBase64;
+      } catch (err) {
+        console.error('[WIBBY E2EE] Init key error:', err);
+        return '';
+      } finally {
+        this.initPromise = null;
+      }
+    })();
+
+    return this.initPromise;
+  }
+
+  private async syncPublicKey(userUid: string, pubBase64: string, token: string): Promise<void> {
+    try {
+      const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
+      const res = await fetch(`${baseUrl}/api/users/keys`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({ publicKey: pubBase64 })
+      });
+      if (res.ok) {
+        localStorage.setItem(`${KEY_STORAGE_PREFIX}synced_${userUid}`, pubBase64);
+      }
+    } catch (syncErr) {
+      console.warn('[WIBBY E2EE] Key sync with server failed:', syncErr);
     }
   }
 
@@ -122,11 +181,15 @@ class E2EEService {
   async establishSession(partnerUid: string, partnerPublicKeyBase64: string): Promise<boolean> {
     if (!this.keyPair || !partnerPublicKeyBase64) return false;
 
+    if (this.sharedKeys.has(partnerUid) && this.partnerPubKeys.get(partnerUid) === partnerPublicKeyBase64) {
+      return true;
+    }
+
     try {
-      const pubBytes = Uint8Array.from(atob(partnerPublicKeyBase64), c => c.charCodeAt(0));
+      const pubBytes = base64ToUint8(partnerPublicKeyBase64);
       const partnerPubKey = await window.crypto.subtle.importKey(
         'spki',
-        pubBytes.buffer,
+        pubBytes.buffer as ArrayBuffer,
         { name: 'ECDH', namedCurve: 'P-256' },
         true,
         []
@@ -141,6 +204,7 @@ class E2EEService {
       );
 
       this.sharedKeys.set(partnerUid, derivedKey);
+      this.partnerPubKeys.set(partnerUid, partnerPublicKeyBase64);
       return true;
     } catch (err) {
       console.error('[WIBBY E2EE] Derive shared key error:', err);
@@ -149,14 +213,16 @@ class E2EEService {
   }
 
   /**
-   * Ensure session is established with partner
+   * Ensure session is established with partner (re-derives if partner public key rotated)
    */
-  async ensureSession(partnerUid: string, partnerPublicKeyBase64?: string, token?: string): Promise<boolean> {
-    if (this.hasSharedKey(partnerUid)) {
-      return true;
+  async ensureSession(partnerUid: string, partnerPublicKeyBase64?: string, token?: string, forceRefresh = false): Promise<boolean> {
+    if (!forceRefresh && this.hasSharedKey(partnerUid)) {
+      if (!partnerPublicKeyBase64 || this.partnerPubKeys.get(partnerUid) === partnerPublicKeyBase64) {
+        return true;
+      }
     }
 
-    let pubKey = partnerPublicKeyBase64;
+    let pubKey = forceRefresh ? undefined : partnerPublicKeyBase64;
     if (!pubKey && token) {
       try {
         const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
@@ -178,7 +244,7 @@ class E2EEService {
       return await this.establishSession(partnerUid, pubKey);
     }
 
-    return false;
+    return this.hasSharedKey(partnerUid);
   }
 
   /**
@@ -198,8 +264,8 @@ class E2EEService {
         encoded
       );
 
-      const ciphertextBase64 = btoa(String.fromCharCode(...new Uint8Array(cipherBuffer)));
-      const ivBase64 = btoa(String.fromCharCode(...iv));
+      const ciphertextBase64 = uint8ToBase64(new Uint8Array(cipherBuffer));
+      const ivBase64 = uint8ToBase64(iv);
 
       return {
         ciphertext: ciphertextBase64,
@@ -220,13 +286,13 @@ class E2EEService {
     if (!key || !payload?.ciphertext || !payload?.iv) return null;
 
     try {
-      const iv = Uint8Array.from(atob(payload.iv), c => c.charCodeAt(0));
-      const cipherBytes = Uint8Array.from(atob(payload.ciphertext), c => c.charCodeAt(0));
+      const iv = base64ToUint8(payload.iv);
+      const cipherBytes = base64ToUint8(payload.ciphertext);
 
       const decryptedBuffer = await window.crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv },
+        { name: 'AES-GCM', iv: iv as BufferSource },
         key,
-        cipherBytes.buffer
+        cipherBytes.buffer as ArrayBuffer
       );
 
       return new TextDecoder().decode(decryptedBuffer);
@@ -234,6 +300,10 @@ class E2EEService {
       console.error('[WIBBY E2EE] Decryption error:', err);
       return null;
     }
+  }
+
+  getPartnerPublicKeyBase64(partnerUid: string): string {
+    return this.partnerPubKeys.get(partnerUid) || '';
   }
 
   /**

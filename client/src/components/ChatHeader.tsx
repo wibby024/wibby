@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useSocket } from '../context/SocketContext';
 import { useAuth } from '../context/AuthContext';
@@ -30,7 +30,7 @@ interface ChatHeaderProps {
   onClearChat?: (mode: 'everything' | 'messages_only') => void;
 }
 
-export default function ChatHeader({ 
+export default React.memo(function ChatHeader({ 
   onMenuClick, 
   partner, 
   conversationId,
@@ -489,4 +489,4 @@ export default function ChatHeader({
       )}
     </header>
   );
-}
+});

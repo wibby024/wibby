@@ -15,13 +15,18 @@ export async function connectToDatabase(): Promise<{ client: MongoClient; db: Db
   }
 
   try {
-    client = new MongoClient(uri);
+    client = new MongoClient(uri, {
+      maxPoolSize: 10,
+      minPoolSize: 1,
+      maxIdleTimeMS: 60000,
+      serverSelectionTimeoutMS: 10000
+    });
     await client.connect();
     db = client.db(dbName);
     console.log('Connected to MongoDB');
     
-    // Production Indexes Setup
-    await Promise.allSettled([
+    // Ensure indexes in background so cold-start server readiness is not blocked
+    void Promise.allSettled([
       // Users collection
       db.collection('users').createIndex({ firebaseUid: 1 }, { unique: true }),
       db.collection('users').createIndex({ username: 1 }, { unique: true, sparse: true }),
@@ -39,6 +44,7 @@ export async function connectToDatabase(): Promise<{ client: MongoClient; db: Db
       db.collection('conversations').createIndex({ updatedAt: -1 }),
 
       // Messages collection
+      db.collection('messages').createIndex({ conversationId: 1, seq: -1, createdAt: -1, _id: -1 }),
       db.collection('messages').createIndex({ conversationId: 1, seq: -1 }, { sparse: true }),
       db.collection('messages').createIndex({ conversationId: 1, createdAt: -1 }),
       db.collection('messages').createIndex({ conversationId: 1, createdAt: 1 }),
