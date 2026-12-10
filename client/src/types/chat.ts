@@ -77,7 +77,7 @@ export interface Message {
   deletedForSelf?: boolean;
   replyToMessageId?: string | null;
   forwardedFromMessageId?: string | null;
-  reactions?: { senderId: string; emoji: string }[];
+  reactions?: { senderId: string; emoji: string; e2ee?: { ciphertext: string; iv: string; version: number; senderPub?: string; recipientPub?: string } | null }[];
   status: 'sending' | 'sent' | 'delivered' | 'seen' | 'failed';
   starredBy?: string[];
   isPinned?: boolean;

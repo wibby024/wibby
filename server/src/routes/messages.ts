@@ -99,7 +99,8 @@ const messageSchema = z.object({
 });
 
 const reactionSchema = z.object({
-  emoji: z.string().min(1).max(10)
+  emoji: z.string().min(1).max(40).nullable().optional(),
+  e2ee: e2eeSchema.optional()
 });
 
 // Middleware to verify conversation membership
@@ -873,12 +874,22 @@ router.post('/:messageId/reactions', requireAuth, verifyMembership, async (req: 
       { _id: msgObjId, conversationId: new ObjectId(conversationId) },
       { $pull: { reactions: { senderId: user.uid } } } as any
     );
-    
-    // Add new reaction if emoji provided
-    if (validatedData.emoji) {
+
+    const hasReaction = Boolean(validatedData.e2ee || validatedData.emoji);
+    const storedEmoji = validatedData.e2ee ? '[Encrypted Reaction]' : (validatedData.emoji || null);
+
+    // Add new reaction if provided (null / omitted removes the user's reaction)
+    if (hasReaction) {
+      const reactionEntry: any = {
+        senderId: user.uid,
+        emoji: storedEmoji
+      };
+      if (validatedData.e2ee) {
+        reactionEntry.e2ee = validatedData.e2ee;
+      }
       await db.collection('messages').updateOne(
         { _id: msgObjId },
-        { $push: { reactions: { senderId: user.uid, emoji: validatedData.emoji } } } as any
+        { $push: { reactions: reactionEntry } } as any
       );
     }
 
@@ -888,7 +899,8 @@ router.post('/:messageId/reactions', requireAuth, verifyMembership, async (req: 
         messageId,
         conversationId,
         senderId: user.uid,
-        emoji: validatedData.emoji
+        emoji: storedEmoji,
+        e2ee: validatedData.e2ee || null
       });
     }
 

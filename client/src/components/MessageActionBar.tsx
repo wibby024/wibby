@@ -1,89 +1,159 @@
-import React, { useRef, useLayoutEffect, useState } from 'react';
+import React, { useRef, useLayoutEffect, useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import './MessageActionBar.css';
+
+export const QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
 
 interface MessageActionBarProps {
   isOwn: boolean;
+  anchorRect: DOMRect;
+  activeEmoji?: string;
   onReact: (emoji: string) => void;
   onContextMenu: (e: React.MouseEvent | React.TouchEvent) => void;
   onEmojiPicker: (e: React.MouseEvent) => void;
   onReply?: () => void;
+  onClose?: () => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
 }
 
-export default function MessageActionBar({ isOwn, onReact, onContextMenu, onEmojiPicker, onReply }: MessageActionBarProps) {
+export default function MessageActionBar({
+  isOwn,
+  anchorRect,
+  activeEmoji,
+  onReact,
+  onContextMenu,
+  onEmojiPicker,
+  onReply,
+  onClose,
+  onMouseEnter,
+  onMouseLeave
+}: MessageActionBarProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const [style, setStyle] = useState<React.CSSProperties>({ opacity: 0 });
+  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
 
   useLayoutEffect(() => {
-    if (!ref.current) return;
-    const parent = ref.current.closest('.message-container') || ref.current.parentElement;
-    if (!parent) return;
+    const updatePosition = () => {
+      if (!ref.current) return;
 
-    const barRect = ref.current.getBoundingClientRect();
-    const parentRect = parent.getBoundingClientRect();
-    
-    // Default positioning relative to the message-wrapper
-    let top = -barRect.height + 12; // Slightly overlap top of message
-    
-    // If outgoing, place to the left of the message. If incoming, place to the right.
-    let left = isOwn ? -barRect.width + 40 : parentRect.width - 40;
+      const vv = window.visualViewport;
+      const vpTop = vv ? vv.offsetTop : 0;
+      const vpLeft = vv ? vv.offsetLeft : 0;
+      const vpWidth = vv ? vv.width : window.innerWidth;
+      const vpHeight = vv ? vv.height : window.innerHeight;
 
-    // Chat panel collision logic — reaction bar strictly belongs to chat and must NEVER enter sidebar
-    const chatPanel = (ref.current.closest('.chat-panel') as HTMLElement | null) || document.querySelector('.chat-panel');
-    const chatRect = chatPanel
-      ? chatPanel.getBoundingClientRect()
-      : { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
+      const barRect = ref.current.getBoundingClientRect();
+      const barWidth = barRect.width || 296;
+      const barHeight = barRect.height || 44;
 
-    const minGlobalLeft = chatRect.left + 8;
-    const maxGlobalLeft = Math.max(minGlobalLeft, chatRect.right - barRect.width - 8);
-    const minGlobalTop = chatRect.top + 60; // below chat header
-    const maxGlobalTop = Math.max(minGlobalTop, chatRect.bottom - barRect.height - 70); // above composer
+      const chatPanel = document.querySelector('.chat-panel') as HTMLElement | null;
+      const chatRect = chatPanel
+        ? chatPanel.getBoundingClientRect()
+        : { left: vpLeft, right: vpLeft + vpWidth, top: vpTop, bottom: vpTop + vpHeight };
 
-    let globalTop = parentRect.top + top;
+      const SAFE_MARGIN = 8;
+      const minTop = Math.max(vpTop + SAFE_MARGIN, chatRect.top + 60);
+      const maxTop = Math.max(minTop, Math.min(vpTop + vpHeight, chatRect.bottom) - barHeight - 70);
 
-    // Shift down if clipping top of chat viewport
-    if (globalTop < minGlobalTop) {
-      top = parentRect.height + 4;
-    } else if (globalTop > maxGlobalTop) {
-      top = -barRect.height - 4;
-    }
+      // Prefer cleanly above the message bubble; flip below if near header
+      let top = anchorRect.top - barHeight - 8;
+      if (top < minTop) {
+        top = anchorRect.bottom + 8;
+      }
+      if (top > maxTop) {
+        top = Math.max(minTop, anchorRect.top - barHeight - 8);
+      }
+      if (top < vpTop + SAFE_MARGIN) top = vpTop + SAFE_MARGIN;
+      if (top + barHeight > vpTop + vpHeight - SAFE_MARGIN) {
+        top = Math.max(vpTop + SAFE_MARGIN, vpTop + vpHeight - barHeight - SAFE_MARGIN);
+      }
 
-    // Shift horizontally strictly within the chat viewport
-    const currentGlobalLeft = parentRect.left + left;
-    if (currentGlobalLeft < minGlobalLeft) {
-      left = minGlobalLeft - parentRect.left;
-    } else if (currentGlobalLeft > maxGlobalLeft) {
-      left = maxGlobalLeft - parentRect.left;
-    }
+      let left = isOwn ? anchorRect.right - barWidth : anchorRect.left;
+      const minLeft = Math.max(vpLeft + SAFE_MARGIN, chatRect.left + SAFE_MARGIN);
+      const maxLeft = Math.max(minLeft, Math.min(vpLeft + vpWidth, chatRect.right) - barWidth - SAFE_MARGIN);
+      if (left > maxLeft) left = maxLeft;
+      if (left < minLeft) left = minLeft;
 
-    setStyle({
-      top: `${top}px`,
-      left: `${left}px`,
-      opacity: 1,
-      transform: 'scale(1)'
-    });
-  }, [isOwn]);
+      setCoords({ top, left });
+    };
 
-  return (
-    <div className={`message-action-bar ${isOwn ? 'outgoing' : 'incoming'}`} ref={ref} style={style}>
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.visualViewport?.addEventListener('resize', updatePosition);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.visualViewport?.removeEventListener('resize', updatePosition);
+    };
+  }, [anchorRect, isOwn]);
+
+  useEffect(() => {
+    if (!onClose) return;
+    const handleOutside = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (ref.current && ref.current.contains(target)) return;
+      onClose();
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside, { passive: true });
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [onClose]);
+
+  const bar = (
+    <div
+      className={`message-action-bar ${isOwn ? 'outgoing' : 'incoming'} ${coords ? 'is-ready' : ''}`}
+      data-message-action-bar="true"
+      ref={ref}
+      style={
+        coords
+          ? { position: 'fixed', top: coords.top, left: coords.left, zIndex: 9500 }
+          : { position: 'fixed', top: anchorRect.top, left: anchorRect.left, opacity: 0, pointerEvents: 'none', zIndex: 9500 }
+      }
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onTouchStart={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+    >
       <div className="action-bar-reactions">
-        {['👍', '❤️', '😂', '😮', '😢', '🔥'].map(emoji => (
-          <button 
-            key={emoji} 
-            className="action-btn reaction-btn" 
-            onClick={() => onReact(emoji)} 
+        {QUICK_REACTIONS.map(emoji => (
+          <button
+            type="button"
+            key={emoji}
+            className={`action-btn reaction-btn ${activeEmoji === emoji ? 'active' : ''}`}
+            onClick={() => onReact(emoji)}
             aria-label={`React with ${emoji}`}
+            aria-pressed={activeEmoji === emoji}
           >
             {emoji}
           </button>
         ))}
-        <button type="button" className="action-btn plus-btn" data-emoji-trigger="true" onClick={onEmojiPicker} aria-label="Open emoji picker">＋</button>
+        <button
+          type="button"
+          className="action-btn plus-btn"
+          data-emoji-trigger="true"
+          onClick={onEmojiPicker}
+          aria-label="Open emoji picker"
+          title="More emojis"
+        >
+          ＋
+        </button>
       </div>
       <div className="action-bar-divider" />
       {onReply && (
-        <button 
-          className="action-btn reply-btn" 
-          onClick={onReply} 
-          aria-label="Reply" 
+        <button
+          type="button"
+          className="action-btn reply-btn"
+          onClick={onReply}
+          aria-label="Reply"
           title="Reply"
         >
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -92,7 +162,17 @@ export default function MessageActionBar({ isOwn, onReact, onContextMenu, onEmoj
           </svg>
         </button>
       )}
-      <button className="action-btn context-menu-btn" onClick={onContextMenu} aria-label="More message actions">⋯</button>
+      <button
+        type="button"
+        className="action-btn context-menu-btn"
+        onClick={onContextMenu}
+        aria-label="More message actions"
+        title="More options"
+      >
+        ⋯
+      </button>
     </div>
   );
+
+  return createPortal(bar, document.body);
 }

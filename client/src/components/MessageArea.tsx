@@ -561,7 +561,7 @@ const IncomingMessage = React.memo(function IncomingMessage({
   msg: Message, 
   onVisible: (id: string) => void, 
   replyToMessage?: Message,
-  renderReactions: (reactions?: { senderId: string; emoji: string }[]) => React.ReactNode,
+  renderReactions: (msgId: string, reactions?: Message['reactions']) => React.ReactNode,
   onNavigateToReply?: (targetId: string) => void,
   partnerName?: string,
   currentUserId?: string,
@@ -663,7 +663,7 @@ const IncomingMessage = React.memo(function IncomingMessage({
           </>
         )}
       </div>
-      {!msg.deletedAt && renderReactions(msg.reactions)}
+      {!msg.deletedAt && renderReactions(msg._id, msg.reactions)}
     </>
   );
 });
@@ -698,7 +698,11 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const touchStartRef = useRef<{ x: number; y: number; id: string; offset: number; bubbleEl: HTMLElement | null } | null>(null);
   const isHorizontalSwipeRef = useRef<boolean | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [hoveredMessageId, setHoveredMessageId] = useState<string | null>(null);
+  const [activeActionBar, setActiveActionBar] = useState<{ msgId: string; anchorRect: DOMRect; isOwn: boolean } | null>(null);
+  const activeActionBarRef = useRef<{ msgId: string; anchorRect: DOMRect; isOwn: boolean } | null>(null);
+  activeActionBarRef.current = activeActionBar;
+  const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const touchLongPressAtRef = useRef<number>(0);
   const [emojiPicker, setEmojiPicker] = useState<{ msgId: string, anchorRect: DOMRect, isOwn: boolean } | null>(null);
   const emojiPickerRef = useRef<{ msgId: string, anchorRect: DOMRect, isOwn: boolean } | null>(null);
   emojiPickerRef.current = emojiPicker;
@@ -790,46 +794,69 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       if (!mounted || !partnerUid) return;
       setMessages(prev => {
         const needsDecrypt = prev.some(
-          m => m.e2ee?.ciphertext && (!m.text || m.text.startsWith('[Encrypted'))
+          m =>
+            (m.e2ee?.ciphertext && (!m.text || m.text.startsWith('[Encrypted'))) ||
+            Boolean(m.reactions?.some(r => r.e2ee?.ciphertext && (!r.emoji || r.emoji === '[Encrypted Reaction]')))
         );
         if (!needsDecrypt) return prev;
         Promise.all(
           prev.map(async (m) => {
-            if (!m.e2ee?.ciphertext || (m.text && !m.text.startsWith('[Encrypted'))) return m;
-            const plaintext = await e2eeService.decrypt({
-              ciphertext: m.e2ee.ciphertext,
-              iv: m.e2ee.iv,
-              version: m.e2ee.version || 1,
-              senderPub: m.e2ee.senderPub,
-              recipientPub: m.e2ee.recipientPub
-            }, partnerUid);
-            let updated = plaintext ? applyDecryptedPlaintext(m, plaintext) : m;
-            if (updated.liveLocationE2ee?.ciphertext && updated.liveLocationE2ee?.iv) {
-              const livePlain = await e2eeService.decrypt({
-                ciphertext: updated.liveLocationE2ee.ciphertext,
-                iv: updated.liveLocationE2ee.iv,
-                version: updated.liveLocationE2ee.version || 1,
-                senderPub: updated.liveLocationE2ee.senderPub,
-                recipientPub: updated.liveLocationE2ee.recipientPub
+            let updated = m;
+            if (m.e2ee?.ciphertext && (!m.text || m.text.startsWith('[Encrypted'))) {
+              const plaintext = await e2eeService.decrypt({
+                ciphertext: m.e2ee.ciphertext,
+                iv: m.e2ee.iv,
+                version: m.e2ee.version || 1,
+                senderPub: m.e2ee.senderPub,
+                recipientPub: m.e2ee.recipientPub
               }, partnerUid);
-              if (livePlain) {
-                try {
-                  const liveCoords = JSON.parse(livePlain);
-                  if (typeof liveCoords.latitude === 'number' && typeof liveCoords.longitude === 'number') {
-                    updated = {
-                      ...updated,
-                      location: {
-                        ...(updated.location || {}),
-                        latitude: liveCoords.latitude,
-                        longitude: liveCoords.longitude,
-                        accuracy: liveCoords.accuracy ?? updated.location?.accuracy,
-                        speed: liveCoords.speed ?? updated.location?.speed,
-                        heading: liveCoords.heading ?? updated.location?.heading
-                      }
-                    };
-                  }
-                } catch {}
+              updated = plaintext ? applyDecryptedPlaintext(m, plaintext) : m;
+              if (updated.liveLocationE2ee?.ciphertext && updated.liveLocationE2ee?.iv) {
+                const livePlain = await e2eeService.decrypt({
+                  ciphertext: updated.liveLocationE2ee.ciphertext,
+                  iv: updated.liveLocationE2ee.iv,
+                  version: updated.liveLocationE2ee.version || 1,
+                  senderPub: updated.liveLocationE2ee.senderPub,
+                  recipientPub: updated.liveLocationE2ee.recipientPub
+                }, partnerUid);
+                if (livePlain) {
+                  try {
+                    const liveCoords = JSON.parse(livePlain);
+                    if (typeof liveCoords.latitude === 'number' && typeof liveCoords.longitude === 'number') {
+                      updated = {
+                        ...updated,
+                        location: {
+                          ...(updated.location || {}),
+                          latitude: liveCoords.latitude,
+                          longitude: liveCoords.longitude,
+                          accuracy: liveCoords.accuracy ?? updated.location?.accuracy,
+                          speed: liveCoords.speed ?? updated.location?.speed,
+                          heading: liveCoords.heading ?? updated.location?.heading
+                        }
+                      };
+                    }
+                  } catch {}
+                }
               }
+            }
+
+            if (updated.reactions?.some(r => r.e2ee?.ciphertext && (!r.emoji || r.emoji === '[Encrypted Reaction]'))) {
+              const decryptedReactions = await Promise.all(
+                updated.reactions.map(async (r) => {
+                  if (r.e2ee?.ciphertext && r.e2ee?.iv) {
+                    const plainEmoji = await e2eeService.decrypt({
+                      ciphertext: r.e2ee.ciphertext,
+                      iv: r.e2ee.iv,
+                      version: r.e2ee.version || 1,
+                      senderPub: r.e2ee.senderPub,
+                      recipientPub: r.e2ee.recipientPub
+                    }, partnerUid);
+                    if (plainEmoji) return { ...r, emoji: plainEmoji };
+                  }
+                  return r;
+                })
+              );
+              updated = { ...updated, reactions: decryptedReactions };
             }
             return updated;
           })
@@ -844,8 +871,29 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       mounted = false;
     };
   }, [user, partnerUid, partner?.e2eePublicKey, applyDecryptedPlaintext]);
+  const decryptMessageReactions = useCallback(async (reactions: Message['reactions'], targetUid: string) => {
+    if (!reactions || reactions.length === 0) return reactions;
+    return Promise.all(
+      reactions.map(async (r) => {
+        if (r.e2ee?.ciphertext && r.e2ee?.iv) {
+          const plainEmoji = await e2eeService.decrypt({
+            ciphertext: r.e2ee.ciphertext,
+            iv: r.e2ee.iv,
+            version: r.e2ee.version || 1,
+            senderPub: r.e2ee.senderPub,
+            recipientPub: r.e2ee.recipientPub
+          }, targetUid);
+          if (plainEmoji) return { ...r, emoji: plainEmoji };
+        }
+        return r;
+      })
+    );
+  }, []);
+
   const decryptMessage = useCallback(async (msg: Message): Promise<Message> => {
-    if (!msg.e2ee || !msg.e2ee.ciphertext || !msg.e2ee.iv) return msg;
+    const hasMessageE2ee = Boolean(msg.e2ee?.ciphertext && msg.e2ee?.iv);
+    const hasReactionE2ee = Boolean(msg.reactions?.some(r => r.e2ee?.ciphertext && r.e2ee?.iv));
+    if (!hasMessageE2ee && !hasReactionE2ee) return msg;
     const targetUid = partnerUid;
     if (!targetUid) return msg;
     try {
@@ -855,60 +903,70 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
         await e2eeService.ensureSession(targetUid, partner?.e2eePublicKey, token);
       }
 
-      const payload = {
-        ciphertext: msg.e2ee.ciphertext,
-        iv: msg.e2ee.iv,
-        version: msg.e2ee.version || 1,
-        senderPub: msg.e2ee.senderPub,
-        recipientPub: msg.e2ee.recipientPub
-      };
-      let plaintext = await e2eeService.decrypt(payload, targetUid);
+      let result = msg;
+      if (hasMessageE2ee && msg.e2ee) {
+        const payload = {
+          ciphertext: msg.e2ee.ciphertext,
+          iv: msg.e2ee.iv,
+          version: msg.e2ee.version || 1,
+          senderPub: msg.e2ee.senderPub,
+          recipientPub: msg.e2ee.recipientPub
+        };
+        let plaintext = await e2eeService.decrypt(payload, targetUid);
 
-      // If decryption failed, try refreshing partner's latest public key once in case it rotated
-      if (!plaintext && user) {
-        const token = await user.getIdToken();
-        const refreshed = await e2eeService.ensureSession(targetUid, undefined, token, true);
-        if (refreshed) {
-          plaintext = await e2eeService.decrypt(payload, targetUid);
-        }
-      }
-
-      if (plaintext) {
-        let decryptedMsg = applyDecryptedPlaintext(msg, plaintext);
-        if (decryptedMsg.liveLocationE2ee?.ciphertext && decryptedMsg.liveLocationE2ee?.iv) {
-          const livePlain = await e2eeService.decrypt({
-            ciphertext: decryptedMsg.liveLocationE2ee.ciphertext,
-            iv: decryptedMsg.liveLocationE2ee.iv,
-            version: decryptedMsg.liveLocationE2ee.version || 1,
-            senderPub: decryptedMsg.liveLocationE2ee.senderPub,
-            recipientPub: decryptedMsg.liveLocationE2ee.recipientPub
-          }, targetUid);
-          if (livePlain) {
-            try {
-              const liveCoords = JSON.parse(livePlain);
-              if (typeof liveCoords.latitude === 'number' && typeof liveCoords.longitude === 'number') {
-                decryptedMsg = {
-                  ...decryptedMsg,
-                  location: {
-                    ...(decryptedMsg.location || {}),
-                    latitude: liveCoords.latitude,
-                    longitude: liveCoords.longitude,
-                    accuracy: liveCoords.accuracy ?? decryptedMsg.location?.accuracy,
-                    speed: liveCoords.speed ?? decryptedMsg.location?.speed,
-                    heading: liveCoords.heading ?? decryptedMsg.location?.heading
-                  }
-                };
-              }
-            } catch {}
+        // If decryption failed, try refreshing partner's latest public key once in case it rotated
+        if (!plaintext && user) {
+          const token = await user.getIdToken();
+          const refreshed = await e2eeService.ensureSession(targetUid, undefined, token, true);
+          if (refreshed) {
+            plaintext = await e2eeService.decrypt(payload, targetUid);
           }
         }
-        return decryptedMsg;
+
+        if (plaintext) {
+          result = applyDecryptedPlaintext(msg, plaintext);
+          if (result.liveLocationE2ee?.ciphertext && result.liveLocationE2ee?.iv) {
+            const livePlain = await e2eeService.decrypt({
+              ciphertext: result.liveLocationE2ee.ciphertext,
+              iv: result.liveLocationE2ee.iv,
+              version: result.liveLocationE2ee.version || 1,
+              senderPub: result.liveLocationE2ee.senderPub,
+              recipientPub: result.liveLocationE2ee.recipientPub
+            }, targetUid);
+            if (livePlain) {
+              try {
+                const liveCoords = JSON.parse(livePlain);
+                if (typeof liveCoords.latitude === 'number' && typeof liveCoords.longitude === 'number') {
+                  result = {
+                    ...result,
+                    location: {
+                      ...(result.location || {}),
+                      latitude: liveCoords.latitude,
+                      longitude: liveCoords.longitude,
+                      accuracy: liveCoords.accuracy ?? result.location?.accuracy,
+                      speed: liveCoords.speed ?? result.location?.speed,
+                      heading: liveCoords.heading ?? result.location?.heading
+                    }
+                  };
+                }
+              } catch {}
+            }
+          }
+        }
       }
+
+      if (hasReactionE2ee && result.reactions) {
+        result = {
+          ...result,
+          reactions: await decryptMessageReactions(result.reactions, targetUid)
+        };
+      }
+      return result;
     } catch (err) {
       console.warn('Failed to decrypt message:', msg._id, err);
     }
     return msg;
-  }, [partnerUid, partner?.e2eePublicKey, user, applyDecryptedPlaintext]);
+  }, [partnerUid, partner?.e2eePublicKey, user, applyDecryptedPlaintext, decryptMessageReactions]);
 
   // Sequential send queue to prevent 1->3->2 race conditions on the network layer
   const sendQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -1428,13 +1486,32 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       ));
     };
 
-    const handleReaction = (data: { messageId: string, senderId: string, emoji: string }) => {
+    const handleReaction = async (data: {
+      messageId: string;
+      senderId: string;
+      emoji: string | null;
+      e2ee?: { ciphertext: string; iv: string; version?: number; senderPub?: string; recipientPub?: string } | null;
+    }) => {
+      let resolvedEmoji = data.emoji;
+      if (data.e2ee?.ciphertext && data.e2ee?.iv && partnerUid) {
+        const plain = await e2eeService.decrypt({
+          ciphertext: data.e2ee.ciphertext,
+          iv: data.e2ee.iv,
+          version: data.e2ee.version || 1,
+          senderPub: data.e2ee.senderPub,
+          recipientPub: data.e2ee.recipientPub
+        }, partnerUid);
+        if (plain) resolvedEmoji = plain;
+      }
+
       setMessages(prev => prev.map(m => {
         if (m._id === data.messageId) {
           const otherReactions = (m.reactions || []).filter(r => r.senderId !== data.senderId);
           return {
             ...m,
-            reactions: data.emoji ? [...otherReactions, { senderId: data.senderId, emoji: data.emoji }] : otherReactions
+            reactions: resolvedEmoji
+              ? [...otherReactions, { senderId: data.senderId, emoji: resolvedEmoji, ...(data.e2ee ? { e2ee: { ...data.e2ee, version: data.e2ee.version || 1 } } : {}) }]
+              : otherReactions
           };
         }
         return m;
@@ -2186,6 +2263,10 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
 
   const handleContextMenu = useCallback((e: React.MouseEvent, msgId: string) => {
     e.preventDefault();
+    if (Date.now() - touchLongPressAtRef.current < 800) {
+      return;
+    }
+    setActiveActionBar(null);
     setContextMenu({ msgId, x: e.clientX, y: e.clientY });
   }, []);
 
@@ -2193,9 +2274,30 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     setContextMenu(null);
   }, []);
 
+  const openActionBarForMessage = useCallback((msgId: string, isOwnMsg: boolean) => {
+    if (hoverCloseTimerRef.current) {
+      clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+    const wrapper = messageRefs.current.get(msgId);
+    const bubble = wrapper?.querySelector('.message-bubble') as HTMLElement | null;
+    if (!bubble) return;
+    const anchorRect = bubble.getBoundingClientRect();
+    setActiveActionBar({ msgId, anchorRect, isOwn: isOwnMsg });
+  }, []);
+
+  const scheduleCloseActionBar = useCallback((msgId: string) => {
+    if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
+    hoverCloseTimerRef.current = setTimeout(() => {
+      setActiveActionBar(prev => (prev?.msgId === msgId ? null : prev));
+      hoverCloseTimerRef.current = null;
+    }, 140);
+  }, []);
+
   const handleScroll = useCallback(() => {
     if (contextMenuRef.current) closeContextMenu();
     if (emojiPickerRef.current) setEmojiPicker(null);
+    if (activeActionBarRef.current) setActiveActionBar(null);
 
     const container = scrollContainerRef.current;
     if (!container) return;
@@ -2240,6 +2342,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const handleReactionSubmit = async (msgId: string, emoji: string) => {
     if (!user || !conversationId) return;
     closeContextMenu();
+    setActiveActionBar(null);
 
     // Compute the final emoji to send FIRST, from the current snapshot — before the optimistic update mutates state
     const currentMsg = messages.find(msg => msg._id === msgId);
@@ -2247,13 +2350,37 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     const isToggleOff = existingUserReaction?.emoji === emoji;
     const finalEmojiToSubmit = isToggleOff ? null : emoji;
 
+    let reactionE2ee: { ciphertext: string; iv: string; version: number; senderPub?: string; recipientPub?: string } | undefined;
+    if (finalEmojiToSubmit) {
+      if (!partnerUid) {
+        showToast('Reaction blocked: Partner E2EE key unavailable.');
+        return;
+      }
+      await e2eeReadyRef.current;
+      if (!e2eeService.hasSession(partnerUid)) {
+        try {
+          const t = await user.getIdToken();
+          await e2eeService.init(user.uid, t);
+          await e2eeService.ensureSession(partnerUid, partner?.e2eePublicKey, t);
+        } catch {}
+      }
+      const enc = await e2eeService.encrypt(finalEmojiToSubmit, partnerUid);
+      if (!enc) {
+        showToast('Reaction blocked: E2EE encryption unavailable.');
+        return;
+      }
+      reactionE2ee = { ...enc, version: 1 };
+    }
+
     // Optimistic UI update
     setMessages(prev => prev.map(m => {
       if (m._id === msgId) {
         const otherReactions = (m.reactions || []).filter(r => r.senderId !== user.uid);
         return {
           ...m,
-          reactions: finalEmojiToSubmit ? [...otherReactions, { senderId: user.uid, emoji: finalEmojiToSubmit }] : otherReactions
+          reactions: finalEmojiToSubmit
+            ? [...otherReactions, { senderId: user.uid, emoji: finalEmojiToSubmit, e2ee: reactionE2ee }]
+            : otherReactions
         };
       }
       return m;
@@ -2267,12 +2394,19 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ emoji: finalEmojiToSubmit })
+        body: JSON.stringify(
+          finalEmojiToSubmit
+            ? { emoji: '[Encrypted Reaction]', e2ee: reactionE2ee }
+            : { emoji: null }
+        )
       });
     } catch (err) {
       console.error('Reaction error:', err);
     }
   };
+
+  const handleReactionSubmitRef = useRef(handleReactionSubmit);
+  handleReactionSubmitRef.current = handleReactionSubmit;
 
   const handleDelete = async (msgId: string, everyone = false) => {
     if (!user || !conversationId) return;
@@ -2423,20 +2557,43 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     });
   };
 
-  const renderReactions = useCallback((reactions?: { senderId: string; emoji: string }[]) => {
+  const currentUserUidRef = useRef<string | undefined>(user?.uid);
+  currentUserUidRef.current = user?.uid;
+
+  const renderReactions = useCallback((msgId: string, reactions?: Message['reactions']) => {
     if (!reactions || reactions.length === 0) return null;
-    
-    const counts = reactions.reduce((acc, r) => {
-      acc[r.emoji] = (acc[r.emoji] || 0) + 1;
+
+    const uid = currentUserUidRef.current;
+    const grouped = reactions.reduce((acc, r) => {
+      const emoji = r.emoji && !r.emoji.startsWith('[Encrypted') ? r.emoji : null;
+      if (!emoji) return acc;
+      if (!acc[emoji]) acc[emoji] = { count: 0, isMine: false };
+      acc[emoji].count += 1;
+      if (uid && r.senderId === uid) acc[emoji].isMine = true;
       return acc;
-    }, {} as Record<string, number>);
-    
+    }, {} as Record<string, { count: number; isMine: boolean }>);
+
+    const entries = Object.entries(grouped);
+    if (entries.length === 0) return null;
+
     return (
       <div className="message-reactions">
-        {Object.entries(counts).map(([emoji, count]) => (
-          <span key={emoji} className="reaction-badge">
-            {emoji} {count > 1 && <span className="reaction-count">{count}</span>}
-          </span>
+        {entries.map(([emoji, info]) => (
+          <button
+            type="button"
+            key={emoji}
+            className={`reaction-badge ${info.isMine ? 'is-mine' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleReactionSubmitRef.current(msgId, emoji);
+            }}
+            title={info.isMine ? `Remove ${emoji} reaction` : `React with ${emoji}`}
+            aria-label={info.isMine ? `Remove ${emoji} reaction` : `React with ${emoji}`}
+            aria-pressed={info.isMine}
+          >
+            <span className="reaction-emoji">{emoji}</span>
+            {info.count > 1 && <span className="reaction-count">{info.count}</span>}
+          </button>
         ))}
       </div>
     );
@@ -2582,18 +2739,21 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
               const showDateSeparator = !prevMsg || (new Date(msg.createdAt).toDateString() !== new Date(prevMsg.createdAt).toDateString());
               const isSelected = selectedMessages.has(msg._id);
 
-              const handleTouchStart = (msgId: string, e: React.TouchEvent) => {
+              const handleTouchStart = (msgId: string, isOwnMsg: boolean, deletedAt: string | null | undefined, e: React.TouchEvent) => {
                 if (isSelectMode) return;
                 const touch = e.touches[0];
                 const bubbleEl = (e.currentTarget as HTMLElement).querySelector('.message-bubble') as HTMLElement | null;
                 touchStartRef.current = { x: touch.clientX, y: touch.clientY, id: msgId, offset: 0, bubbleEl };
                 isHorizontalSwipeRef.current = null;
+                if (longPressTimer.current) clearTimeout(longPressTimer.current);
+                if (deletedAt) return;
                 longPressTimer.current = setTimeout(() => {
-                  setHoveredMessageId(msgId);
+                  touchLongPressAtRef.current = Date.now();
+                  openActionBarForMessage(msgId, isOwnMsg);
                   if (window.navigator?.vibrate) {
-                    try { window.navigator.vibrate(50); } catch {}
+                    try { window.navigator.vibrate(30); } catch {}
                   }
-                }, 500);
+                }, 420);
               };
 
               const handleTouchMove = (msgId: string, isOwnMsg: boolean, e: React.TouchEvent) => {
@@ -2655,6 +2815,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                 isHorizontalSwipeRef.current = null;
               };
 
+              const hasReactions = !msg.deletedAt && Boolean(msg.reactions && msg.reactions.length > 0);
               const messageWrapperProps = {
                 'data-message-id': msg._id,
                 id: `message-${msg._id}`,
@@ -2662,34 +2823,19 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                   if (el) messageRefs.current.set(msg._id, el);
                   else messageRefs.current.delete(msg._id);
                 },
-                className: `message-wrapper ${msg.senderId === user?.uid ? 'own' : 'partner'} group-${position} ${isSelectMode ? 'selectable' : ''} ${isSelected ? 'selected' : ''} ${highlightedMessageId === msg._id ? 'message--reply-target' : ''}`,
+                className: `message-wrapper ${msg.senderId === user?.uid ? 'own' : 'partner'} group-${position} ${hasReactions ? 'has-reactions' : ''} ${isSelectMode ? 'selectable' : ''} ${isSelected ? 'selected' : ''} ${highlightedMessageId === msg._id ? 'message--reply-target' : ''}`,
                 onContextMenu: isSelectMode ? undefined : (e: React.MouseEvent) => handleContextMenu(e, msg._id),
                 onClick: isSelectMode ? () => toggleSelection(msg._id) : undefined,
-                onMouseEnter: () => !isSelectMode && setHoveredMessageId(msg._id),
-                onMouseLeave: () => setHoveredMessageId(null),
-                onTouchStart: (e: React.TouchEvent) => handleTouchStart(msg._id, e),
+                onMouseEnter: () => {
+                  if (!isSelectMode && !msg.deletedAt) {
+                    openActionBarForMessage(msg._id, isOwn);
+                  }
+                },
+                onMouseLeave: () => scheduleCloseActionBar(msg._id),
+                onTouchStart: (e: React.TouchEvent) => handleTouchStart(msg._id, isOwn, msg.deletedAt, e),
                 onTouchEnd: () => handleTouchEnd(msg._id, isOwn),
                 onTouchMove: (e: React.TouchEvent) => handleTouchMove(msg._id, isOwn, e),
                 onTouchCancel: () => handleTouchEnd(msg._id, isOwn),
-              };
-
-              const renderActionBar = () => {
-                if (isSelectMode || hoveredMessageId !== msg._id) return null;
-                return (
-                  <MessageActionBar
-                    isOwn={isOwn}
-                    onReact={(emoji) => handleReactionSubmit(msg._id, emoji)}
-                    onContextMenu={(e: React.MouseEvent | React.TouchEvent) => handleContextMenu(e as any, msg._id)}
-                    onEmojiPicker={(e: React.MouseEvent) => {
-                      const button = e.currentTarget as HTMLElement;
-                      const bubble = button.closest('.message-wrapper')?.querySelector('.message-bubble') || button;
-                      const rect = bubble.getBoundingClientRect();
-                      setEmojiPicker({ msgId: msg._id, anchorRect: rect, isOwn });
-                      setHoveredMessageId(null);
-                    }}
-                    onReply={() => handleReplyClick(msg._id)}
-                  />
-                );
               };
 
               const isStarred = Boolean(user?.uid && msg.starredBy?.includes(user.uid));
@@ -2777,12 +2923,10 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                       </>
                     )}
                   </div>
-                  {!msg.deletedAt && renderReactions(msg.reactions)}
-                  {renderActionBar()}
+                  {!msg.deletedAt && renderReactions(msg._id, msg.reactions)}
                 </div>
               ) : (
                 <div key={msg._id} {...messageWrapperProps}>
-                  {renderActionBar()}
                   <IncomingMessage 
                     msg={msg} 
                     onVisible={handleMessageVisible} 
@@ -2910,6 +3054,42 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
           onDeleteForEveryone={activeMessage.senderId === user?.uid ? () => handleDelete(activeMessage._id, true) : undefined}
         />
       )}
+
+      {activeActionBar && !isSelectMode && (() => {
+        const barMsg = messageMap.get(activeActionBar.msgId);
+        if (!barMsg || barMsg.deletedAt) return null;
+        const activeReaction = barMsg.reactions?.find(r => r.senderId === user?.uid)?.emoji;
+        return (
+          <MessageActionBar
+            isOwn={activeActionBar.isOwn}
+            anchorRect={activeActionBar.anchorRect}
+            activeEmoji={activeReaction && !activeReaction.startsWith('[Encrypted') ? activeReaction : undefined}
+            onReact={(emoji) => handleReactionSubmit(barMsg._id, emoji)}
+            onContextMenu={(e: React.MouseEvent | React.TouchEvent) => {
+              const clientX = 'clientX' in e ? e.clientX : activeActionBar.anchorRect.left + activeActionBar.anchorRect.width / 2;
+              const clientY = 'clientY' in e ? e.clientY : activeActionBar.anchorRect.top;
+              setActiveActionBar(null);
+              setContextMenu({ msgId: barMsg._id, x: clientX, y: clientY });
+            }}
+            onEmojiPicker={() => {
+              setEmojiPicker({ msgId: barMsg._id, anchorRect: activeActionBar.anchorRect, isOwn: activeActionBar.isOwn });
+              setActiveActionBar(null);
+            }}
+            onReply={() => {
+              handleReplyClick(barMsg._id);
+              setActiveActionBar(null);
+            }}
+            onClose={() => setActiveActionBar(null)}
+            onMouseEnter={() => {
+              if (hoverCloseTimerRef.current) {
+                clearTimeout(hoverCloseTimerRef.current);
+                hoverCloseTimerRef.current = null;
+              }
+            }}
+            onMouseLeave={() => scheduleCloseActionBar(barMsg._id)}
+          />
+        );
+      })()}
 
       {emojiPicker && (
         <EmojiPicker
