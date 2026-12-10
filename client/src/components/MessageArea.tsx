@@ -2291,7 +2291,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     hoverCloseTimerRef.current = setTimeout(() => {
       setActiveActionBar(prev => (prev?.msgId === msgId ? null : prev));
       hoverCloseTimerRef.current = null;
-    }, 140);
+    }, 260);
   }, []);
 
   const handleScroll = useCallback(() => {

@@ -22,6 +22,17 @@
   transform: translateY(0) scale(1);
 }
 
+/* Invisible hover bridge below/above the bar so desktop cursor transitions from bubble without dropping hover */
+.message-action-bar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -10px;
+  bottom: -10px;
+  z-index: -1;
+}
+
 .action-bar-reactions {
   display: flex;
   align-items: center;

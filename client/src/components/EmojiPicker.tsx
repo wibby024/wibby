@@ -113,27 +113,36 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
             height: 36
           };
 
-      const pickerRect = containerRef.current.getBoundingClientRect();
       const SAFE_MARGIN = 12;
-      const pickerWidth = pickerRect.width || Math.min(360, vpWidth - SAFE_MARGIN * 2);
-      const preferredHeight = pickerRect.height || Math.min(440, vpHeight - SAFE_MARGIN * 2);
+      const pickerWidth = containerRef.current.offsetWidth || Math.min(360, vpWidth - SAFE_MARGIN * 2);
+      const naturalHeight = Math.min(420, containerRef.current.offsetHeight || 420);
 
-      let top = vpTop + SAFE_MARGIN;
-      const maxHeight = Math.max(220, vpHeight - SAFE_MARGIN * 2);
-      const clampedHeight = Math.min(preferredHeight, maxHeight);
+      const chatPanel = document.querySelector('.chat-panel') as HTMLElement | null;
+      const chatRect = chatPanel
+        ? chatPanel.getBoundingClientRect()
+        : { left: vpLeft, right: vpLeft + vpWidth, top: vpTop, bottom: vpTop + vpHeight };
 
-      const availableHeightBelow = vpTop + vpHeight - effectiveAnchor.bottom - SAFE_MARGIN;
-      const availableHeightAbove = effectiveAnchor.top - vpTop - SAFE_MARGIN;
+      const boundTop = Math.max(vpTop + SAFE_MARGIN, chatRect.top + SAFE_MARGIN);
+      const boundBottom = Math.min(vpTop + vpHeight - SAFE_MARGIN, chatRect.bottom - SAFE_MARGIN);
+      const availableHeightAbove = Math.max(0, effectiveAnchor.top - boundTop - 8);
+      const availableHeightBelow = Math.max(0, boundBottom - effectiveAnchor.bottom - 8);
 
-      if (clampedHeight <= availableHeightAbove && (!hasValidAnchor || effectiveAnchor.top > vpTop + vpHeight * 0.45)) {
-        top = effectiveAnchor.top - clampedHeight - 8;
-      } else if (clampedHeight <= availableHeightBelow) {
-        top = effectiveAnchor.bottom + 8;
-      } else if (availableHeightAbove >= availableHeightBelow) {
-        top = Math.max(vpTop + SAFE_MARGIN, effectiveAnchor.top - clampedHeight - 8);
+      let placeAbove = true;
+      if (naturalHeight <= availableHeightAbove && (!hasValidAnchor || availableHeightAbove >= availableHeightBelow || effectiveAnchor.top > vpTop + vpHeight * 0.45)) {
+        placeAbove = true;
+      } else if (naturalHeight <= availableHeightBelow) {
+        placeAbove = false;
       } else {
-        top = vpTop + SAFE_MARGIN;
+        placeAbove = availableHeightAbove >= availableHeightBelow;
       }
+
+      const sideSpace = placeAbove ? availableHeightAbove : availableHeightBelow;
+      const maxHeight = Math.min(420, Math.max(220, sideSpace));
+      const clampedHeight = Math.min(naturalHeight, maxHeight);
+
+      let top = placeAbove
+        ? effectiveAnchor.top - clampedHeight - 8
+        : effectiveAnchor.bottom + 8;
 
       if (top < vpTop + SAFE_MARGIN) top = vpTop + SAFE_MARGIN;
       if (top + clampedHeight > vpTop + vpHeight - SAFE_MARGIN) {
@@ -141,11 +150,6 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
       }
 
       let left = isOwn ? effectiveAnchor.right - pickerWidth : effectiveAnchor.left;
-
-      const chatPanel = document.querySelector('.chat-panel') as HTMLElement | null;
-      const chatRect = chatPanel
-        ? chatPanel.getBoundingClientRect()
-        : { left: vpLeft, right: vpLeft + vpWidth };
 
       const minLeft = Math.max(vpLeft + SAFE_MARGIN, chatRect.left + SAFE_MARGIN);
       const maxLeft = Math.max(minLeft, Math.min(vpLeft + vpWidth, chatRect.right) - pickerWidth - SAFE_MARGIN);
@@ -203,6 +207,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
           position: 'fixed', 
           top: position.top, 
           left: position.left,
+          height: position.maxHeight,
           maxHeight: position.maxHeight,
           opacity: 1,
           zIndex: 10000 
@@ -210,6 +215,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
           position: 'fixed',
           top: anchorRect ? anchorRect.bottom : 0,
           left: anchorRect ? anchorRect.left : 0,
+          height: 420,
           opacity: 0,
           pointerEvents: 'none'
         }) 
@@ -255,7 +261,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
               autoFocus={!isCoarsePointer}
             />
             {search && (
-              <button className="search-clear-btn" onClick={() => setSearch('')} aria-label="Clear search">✕</button>
+              <button type="button" className="search-clear-btn" onClick={() => setSearch('')} aria-label="Clear search">✕</button>
             )}
           </div>
           
@@ -263,6 +269,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
             <div className="emoji-categories-nav">
               {recentEmojis.length > 0 && (
                 <button
+                  type="button"
                   className={`category-btn ${activeCategory === 'recent' ? 'active' : ''}`}
                   onClick={() => scrollToCategory('recent')}
                   aria-label="Recently Used"
@@ -274,6 +281,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
               )}
               {emojiCategories.map(cat => (
                 <button
+                  type="button"
                   key={cat.id}
                   className={`category-btn ${activeCategory === cat.id ? 'active' : ''}`}
                   onClick={() => scrollToCategory(cat.id)}
@@ -293,7 +301,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
                 {searchResults.length > 0 ? (
                   <div className="emoji-grid">
                     {searchResults.map(emoji => (
-                      <button key={emoji} className="emoji-btn" onClick={() => handleEmojiSelect(emoji)}>
+                      <button type="button" key={emoji} className="emoji-btn" onClick={() => handleEmojiSelect(emoji)}>
                         {emoji}
                       </button>
                     ))}
@@ -309,7 +317,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
                     <div className="category-header">Recently Used</div>
                     <div className="emoji-grid">
                       {recentEmojis.map(emoji => (
-                        <button key={`recent-${emoji}`} className="emoji-btn" onClick={() => handleEmojiSelect(emoji)}>
+                        <button type="button" key={`recent-${emoji}`} className="emoji-btn" onClick={() => handleEmojiSelect(emoji)}>
                           {emoji}
                         </button>
                       ))}
@@ -321,7 +329,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
                     <div className="category-header">{cat.name}</div>
                     <div className="emoji-grid">
                       {cat.emojis.map(emoji => (
-                        <button key={emoji} className="emoji-btn" onClick={() => handleEmojiSelect(emoji)}>
+                        <button type="button" key={emoji} className="emoji-btn" onClick={() => handleEmojiSelect(emoji)}>
                           {emoji}
                         </button>
                       ))}
@@ -339,6 +347,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
           <div className="stickers-grid">
             {STICKERS.map(s => (
               <button
+                type="button"
                 key={s.name}
                 className="sticker-item-btn"
                 onClick={() => {

@@ -56,12 +56,12 @@ export default function MessageActionBar({
       const maxTop = Math.max(minTop, Math.min(vpTop + vpHeight, chatRect.bottom) - barHeight - 70);
 
       // Prefer cleanly above the message bubble; flip below if near header
-      let top = anchorRect.top - barHeight - 8;
+      let top = anchorRect.top - barHeight - 4;
       if (top < minTop) {
-        top = anchorRect.bottom + 8;
+        top = anchorRect.bottom + 4;
       }
       if (top > maxTop) {
-        top = Math.max(minTop, anchorRect.top - barHeight - 8);
+        top = Math.max(minTop, anchorRect.top - barHeight - 4);
       }
       if (top < vpTop + SAFE_MARGIN) top = vpTop + SAFE_MARGIN;
       if (top + barHeight > vpTop + vpHeight - SAFE_MARGIN) {
