@@ -422,11 +422,28 @@ function WibbyAppWrapper() {
       }
     };
 
+    const handlePartnerKeyUpdated = (data: { uid: string; publicKey: string }) => {
+      if (!data?.uid || !data?.publicKey || data.uid === user?.uid) return;
+      setPartner((prev: any) => {
+        if (!prev) return prev;
+        const isMatch = prev.firebaseUid === data.uid || prev.uid === data.uid || prev._id === data.uid;
+        if (!isMatch) return prev;
+        const updated = { ...prev, e2eePublicKey: data.publicKey };
+        if (user?.uid) {
+          try {
+            localStorage.setItem(`wibby-partner-${user.uid}`, JSON.stringify(updated));
+          } catch {}
+        }
+        return updated;
+      });
+    };
+
     socket.on('presence:update', handlePresence);
     socket.on('together:started', handleTogetherStarted);
     socket.on('together:state', handleTogetherState);
     socket.on('together:ended', handleTogetherEnded);
     socket.on('user:profile_updated', handlePartnerProfileUpdated);
+    socket.on('e2ee:key_updated', handlePartnerKeyUpdated);
     socket.on('unpair', handleUnpair);
     socket.on('session:conflict', handleSessionConflict);
     socket.on('session:force_logout', handleForceLogout);
@@ -438,6 +455,7 @@ function WibbyAppWrapper() {
       socket.off('together:state', handleTogetherState);
       socket.off('together:ended', handleTogetherEnded);
       socket.off('user:profile_updated', handlePartnerProfileUpdated);
+      socket.off('e2ee:key_updated', handlePartnerKeyUpdated);
       socket.off('unpair', handleUnpair);
       socket.off('session:conflict', handleSessionConflict);
       socket.off('session:force_logout', handleForceLogout);

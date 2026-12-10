@@ -4,6 +4,7 @@ import type { ChatThemePreset } from '../types/chat';
 import { updatePassword, EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import { notificationService, NOTIFICATION_TONES, type NotificationTone } from '../services/notificationService';
 import { ringtoneService, WIBBY_RINGTONE_PRESETS } from '../services/ringtoneService';
+import { e2eeService } from '../services/e2eeService';
 import {
   IconSettings,
   IconClose,
@@ -499,6 +500,10 @@ export default function SettingsModal({
       const cred = EmailAuthProvider.credential(user.email, currentPassword);
       await reauthenticateWithCredential(user, cred);
       await updatePassword(user, newPassword);
+      try {
+        const token = await user.getIdToken();
+        await e2eeService.updatePasswordBackup(user.uid, newPassword, token);
+      } catch {}
       setPasswordMsg('Password changed successfully!');
       setCurrentPassword('');
       setNewPassword('');

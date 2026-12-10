@@ -745,6 +745,26 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   const partnerUid = partner?.firebaseUid || partner?.uid || partner?.id;
   const e2eeReadyRef = useRef<Promise<void>>(Promise.resolve());
 
+  const applyDecryptedPlaintext = useCallback((msg: Message, plaintext: string): Message => {
+    if (plaintext.startsWith('{') && plaintext.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(plaintext);
+        return {
+          ...msg,
+          type: parsed.type || (parsed.sticker ? 'sticker' : msg.type),
+          text: parsed.text !== undefined ? parsed.text : (parsed.caption || msg.text),
+          gifUrl: parsed.gifUrl || msg.gifUrl,
+          fileName: parsed.fileName || msg.fileName,
+          poll: parsed.poll || msg.poll,
+          location: parsed.location || msg.location,
+          contact: parsed.contact || msg.contact,
+          sticker: parsed.sticker || msg.sticker
+        };
+      } catch {}
+    }
+    return { ...msg, text: plaintext };
+  }, []);
+
   // Initialize E2EE and establish ECDH session with partner before any decrypt/encrypt runs
   useEffect(() => {
     if (!user) return;
@@ -761,10 +781,38 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       }
     })();
     e2eeReadyRef.current = initPromise;
+
+    // Re-decrypt any loaded messages that still show encrypted placeholders once session/keys update
+    initPromise.then(() => {
+      if (!mounted || !partnerUid) return;
+      setMessages(prev => {
+        const needsDecrypt = prev.some(
+          m => m.e2ee?.ciphertext && (!m.text || m.text.startsWith('[Encrypted'))
+        );
+        if (!needsDecrypt) return prev;
+        Promise.all(
+          prev.map(async (m) => {
+            if (!m.e2ee?.ciphertext || (m.text && !m.text.startsWith('[Encrypted'))) return m;
+            const plaintext = await e2eeService.decrypt({
+              ciphertext: m.e2ee.ciphertext,
+              iv: m.e2ee.iv,
+              version: m.e2ee.version || 1,
+              senderPub: m.e2ee.senderPub,
+              recipientPub: m.e2ee.recipientPub
+            }, partnerUid);
+            return plaintext ? applyDecryptedPlaintext(m, plaintext) : m;
+          })
+        ).then(decrypted => {
+          if (mounted) setMessages(decrypted);
+        });
+        return prev;
+      });
+    });
+
     return () => {
       mounted = false;
     };
-  }, [user, partnerUid, partner?.e2eePublicKey]);
+  }, [user, partnerUid, partner?.e2eePublicKey, applyDecryptedPlaintext]);
   const decryptMessage = useCallback(async (msg: Message): Promise<Message> => {
     if (!msg.e2ee || !msg.e2ee.ciphertext || !msg.e2ee.iv) return msg;
     const targetUid = partnerUid;
@@ -779,7 +827,9 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       const payload = {
         ciphertext: msg.e2ee.ciphertext,
         iv: msg.e2ee.iv,
-        version: msg.e2ee.version || 1
+        version: msg.e2ee.version || 1,
+        senderPub: msg.e2ee.senderPub,
+        recipientPub: msg.e2ee.recipientPub
       };
       let plaintext = await e2eeService.decrypt(payload, targetUid);
 
@@ -793,29 +843,13 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       }
 
       if (plaintext) {
-        if (plaintext.startsWith('{') && plaintext.endsWith('}')) {
-          try {
-            const parsed = JSON.parse(plaintext);
-            return {
-              ...msg,
-              type: parsed.type || (parsed.sticker ? 'sticker' : msg.type),
-              text: parsed.text !== undefined ? parsed.text : (parsed.caption || msg.text),
-              gifUrl: parsed.gifUrl || msg.gifUrl,
-              fileName: parsed.fileName || msg.fileName,
-              poll: parsed.poll || msg.poll,
-              location: parsed.location || msg.location,
-              contact: parsed.contact || msg.contact,
-              sticker: parsed.sticker || msg.sticker
-            };
-          } catch {}
-        }
-        return { ...msg, text: plaintext };
+        return applyDecryptedPlaintext(msg, plaintext);
       }
     } catch (err) {
       console.warn('Failed to decrypt message:', msg._id, err);
     }
     return msg;
-  }, [partnerUid, partner?.e2eePublicKey, user]);
+  }, [partnerUid, partner?.e2eePublicKey, user, applyDecryptedPlaintext]);
 
   // Sequential send queue to prevent 1->3->2 race conditions on the network layer
   const sendQueueRef = useRef<Promise<void>>(Promise.resolve());

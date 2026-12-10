@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react'
 import { createUserWithEmailAndPassword, sendEmailVerification, updateProfile } from 'firebase/auth'
 import { auth } from '../../lib/firebase'
 import { useAuth } from '../../context/AuthContext'
+import { e2eeService } from '../../services/e2eeService'
 import './AuthForm.css'
 
 interface RegisterFormProps {
@@ -70,6 +71,12 @@ export default function RegisterForm({ onLogin }: RegisterFormProps) {
       if (!response.ok) {
         const errorData = await response.json()
         throw new Error(errorData.error || 'Failed to create profile')
+      }
+
+      try {
+        await e2eeService.syncWithPassword(userCredential.user.uid, password, idToken)
+      } catch (e2eeErr) {
+        console.warn('[WIBBY E2EE] Post-register key sync note:', e2eeErr)
       }
 
       await refreshProfile()

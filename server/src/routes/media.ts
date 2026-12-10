@@ -90,7 +90,7 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
     const { originalname, mimetype, size } = req.file;
     const clientMessageId = req.body.clientMessageId as string | undefined;
     const rawCaption = typeof req.body.caption === 'string' ? req.body.caption.trim().slice(0, 2000) : '';
-    let parsedE2ee: { ciphertext: string; iv: string; version: number } | null = null;
+    let parsedE2ee: { ciphertext: string; iv: string; version: number; senderPub?: string; recipientPub?: string } | null = null;
     if (req.body.e2ee) {
       try {
         const rawE2ee = typeof req.body.e2ee === 'string' ? JSON.parse(req.body.e2ee) : req.body.e2ee;
@@ -98,7 +98,9 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
           parsedE2ee = {
             ciphertext: rawE2ee.ciphertext,
             iv: rawE2ee.iv,
-            version: typeof rawE2ee.version === 'number' ? rawE2ee.version : 1
+            version: typeof rawE2ee.version === 'number' ? rawE2ee.version : 1,
+            ...(typeof rawE2ee.senderPub === 'string' ? { senderPub: rawE2ee.senderPub } : {}),
+            ...(typeof rawE2ee.recipientPub === 'string' ? { recipientPub: rawE2ee.recipientPub } : {})
           };
         }
       } catch {

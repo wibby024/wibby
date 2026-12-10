@@ -22,7 +22,9 @@ const messageLimiter = rateLimit({
 const e2eeSchema = z.object({
   ciphertext: z.string().min(1),
   iv: z.string().min(1),
-  version: z.number().default(1)
+  version: z.number().default(1),
+  senderPub: z.string().optional(),
+  recipientPub: z.string().optional()
 });
 
 const editSchema = z.object({

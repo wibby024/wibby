@@ -234,7 +234,9 @@ export default function ChatInfoDrawer({
                 const pt = await e2eeService.decrypt({
                   ciphertext: item.e2ee.ciphertext,
                   iv: item.e2ee.iv,
-                  version: item.e2ee.version || 1
+                  version: item.e2ee.version || 1,
+                  senderPub: item.e2ee.senderPub,
+                  recipientPub: item.e2ee.recipientPub
                 }, pUid);
                 if (pt) {
                   if (pt.startsWith('{') && pt.endsWith('}')) {

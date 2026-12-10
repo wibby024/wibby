@@ -90,7 +90,7 @@ export interface Message {
   sticker?: StickerData | null;
   linkPreview?: LinkPreviewData | null;
   gifUrl?: string | null;
-  e2ee?: { ciphertext: string; iv: string; version: number } | null;
+  e2ee?: { ciphertext: string; iv: string; version: number; senderPub?: string; recipientPub?: string } | null;
 }
 
 export interface Story {

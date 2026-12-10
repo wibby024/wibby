@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { signInWithEmailAndPassword } from 'firebase/auth'
 import { auth } from '../../lib/firebase'
+import { e2eeService } from '../../services/e2eeService'
 import './AuthForm.css'
 
 interface LoginFormProps {
@@ -47,7 +48,13 @@ export default function LoginForm({ onRegister, onForgotPassword }: LoginFormPro
         emailToUse = email
       }
 
-      await signInWithEmailAndPassword(auth, emailToUse, password)
+      const cred = await signInWithEmailAndPassword(auth, emailToUse, password)
+      try {
+        const token = await cred.user.getIdToken()
+        await e2eeService.syncWithPassword(cred.user.uid, password, token)
+      } catch (e2eeErr) {
+        console.warn('[WIBBY E2EE] Post-login key sync note:', e2eeErr)
+      }
     } catch (err: any) {
       setError(err.message || 'Failed to sign in')
     }

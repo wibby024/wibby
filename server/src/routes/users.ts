@@ -653,25 +653,87 @@ router.get('/ice-servers', requireAuth, async (req: Request, res: Response) => {
 
 /**
  * POST /api/users/keys
- * Publish user's ECDH public key for genuine Web Crypto E2EE
+ * Publish user's ECDH public key (and optional zero-knowledge client-encrypted key backup)
  */
+const keyBackupSchema = z.object({
+  ciphertext: z.string().min(1),
+  iv: z.string().min(1),
+  version: z.number().default(1)
+});
+
 router.post('/keys', requireAuth, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user;
-    const { publicKey } = req.body;
+    const { publicKey, encryptedKeyBackup } = req.body;
     if (!publicKey || typeof publicKey !== 'string') {
       return res.status(400).json({ error: 'Public key string required' });
     }
+    const updateSet: Record<string, any> = {
+      e2eePublicKey: publicKey,
+      updatedAt: new Date()
+    };
+    if (encryptedKeyBackup !== undefined && encryptedKeyBackup !== null) {
+      const parsedBackup = keyBackupSchema.safeParse(encryptedKeyBackup);
+      if (!parsedBackup.success) {
+        return res.status(400).json({ error: 'Invalid encryptedKeyBackup format' });
+      }
+      updateSet.e2eeKeyBackup = parsedBackup.data;
+    }
+
     const db = getDb();
     await db.collection('users').updateOne(
       { firebaseUid: user.uid },
-      { $set: { e2eePublicKey: publicKey, updatedAt: new Date() } },
+      { $set: updateSet },
       { upsert: true }
     );
+
+    // Notify partner in real time so they never encrypt with a stale cached public key
+    try {
+      const { getIo } = await import('../socket/index.js');
+      const io = getIo();
+      const convs = await db.collection('conversations')
+        .find({ members: user.uid }, { projection: { _id: 1, members: 1 } })
+        .toArray();
+      const rooms: string[] = [];
+      for (const conv of convs) {
+        rooms.push(`conversation:${conv._id.toString()}`);
+        for (const m of conv.members || []) {
+          if (m !== user.uid) rooms.push(`user:${m}`);
+        }
+      }
+      if (rooms.length > 0) {
+        io.to(rooms).emit('e2ee:key_updated', { uid: user.uid, publicKey });
+      }
+    } catch {
+      // Socket may not be initialized in isolated script runs
+    }
+
     res.json({ success: true, publicKey });
   } catch (error) {
     console.error('Error saving E2EE public key:', error);
     res.status(500).json({ error: 'Failed to save public key' });
+  }
+});
+
+/**
+ * GET /api/users/keys/backup
+ * Retrieve authenticated user's client-encrypted ECDH key backup (ciphertext only)
+ */
+router.get('/keys/backup', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    const db = getDb();
+    const userDoc = await db.collection('users').findOne(
+      { firebaseUid: user.uid },
+      { projection: { e2eePublicKey: 1, e2eeKeyBackup: 1 } }
+    );
+    res.json({
+      publicKey: userDoc?.e2eePublicKey || null,
+      encryptedKeyBackup: userDoc?.e2eeKeyBackup || null
+    });
+  } catch (error) {
+    console.error('Error fetching E2EE key backup:', error);
+    res.status(500).json({ error: 'Failed to fetch key backup' });
   }
 });
 
