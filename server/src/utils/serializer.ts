@@ -67,6 +67,7 @@ export function serializeMessage(doc: any): any {
     contact: doc.contact || null,
     sticker: doc.sticker || null,
     linkPreview: doc.linkPreview || null,
-    e2ee: doc.e2ee || null
+    e2ee: doc.e2ee || null,
+    liveLocationE2ee: doc.liveLocationE2ee || null
   };
 }

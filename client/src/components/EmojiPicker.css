@@ -11,18 +11,17 @@
   flex-direction: column;
   overflow: hidden;
   backdrop-filter: blur(10px);
-  animation: emojiPickerAppear 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: emojiPickerAppear 0.16s cubic-bezier(0.16, 1, 0.3, 1);
   transform-origin: center bottom;
   pointer-events: auto;
+  z-index: 10000;
 }
 
 @keyframes emojiPickerAppear {
   0% {
-    opacity: 0;
     transform: scale(0.96);
   }
   100% {
-    opacity: 1;
     transform: scale(1);
   }
 }

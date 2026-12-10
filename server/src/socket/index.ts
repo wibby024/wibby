@@ -349,20 +349,44 @@ export function initializeSocket(httpServer: HttpServer) {
       }
     });
 
-    // Handle real-time Live Location coordinate stream
+    // Handle real-time Live Location coordinate stream (E2EE preferred; legacy plaintext supported only when e2ee omitted)
     socket.on('location:live_update', async (data: {
       conversationId: string;
       messageId: string;
-      latitude: number;
-      longitude: number;
+      e2ee?: { ciphertext: string; iv: string; version?: number; senderPub?: string; recipientPub?: string };
+      latitude?: number;
+      longitude?: number;
       accuracy?: number;
       speed?: number;
       heading?: number;
     }) => {
       try {
-        if (!data?.conversationId || !data?.messageId || typeof data.latitude !== 'number' || typeof data.longitude !== 'number') return;
-        
-        // Broadcast immediately to conversation room
+        if (!data?.conversationId || !data?.messageId) return;
+        const updatedAt = new Date().toISOString();
+
+        if (data.e2ee && data.e2ee.ciphertext && data.e2ee.iv) {
+          io.to(`conversation:${data.conversationId}`).emit('location:live_update', {
+            conversationId: data.conversationId,
+            messageId: data.messageId,
+            e2ee: data.e2ee,
+            updatedAt
+          });
+
+          const db = getDb();
+          db.collection('messages').updateOne(
+            { _id: new ObjectId(data.messageId), conversationId: new ObjectId(data.conversationId) },
+            {
+              $set: {
+                liveLocationE2ee: data.e2ee
+              }
+            }
+          ).catch(e => console.error('Error updating encrypted live location in db:', e));
+          return;
+        }
+
+        if (typeof data.latitude !== 'number' || typeof data.longitude !== 'number') return;
+
+        // Legacy unencrypted fallback
         io.to(`conversation:${data.conversationId}`).emit('location:live_update', {
           conversationId: data.conversationId,
           messageId: data.messageId,
@@ -371,10 +395,9 @@ export function initializeSocket(httpServer: HttpServer) {
           accuracy: data.accuracy,
           speed: data.speed,
           heading: data.heading,
-          updatedAt: new Date().toISOString()
+          updatedAt
         });
 
-        // Persist newest coordinates to MongoDB asynchronously
         const db = getDb();
         db.collection('messages').updateOne(
           { _id: new ObjectId(data.messageId) },

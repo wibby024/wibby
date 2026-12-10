@@ -9,6 +9,7 @@ interface EmojiPickerProps {
   onClose: () => void;
   anchorRect?: DOMRect;
   isOwn?: boolean;
+  showMediaTabs?: boolean;
   style?: React.CSSProperties;
 }
 
@@ -36,7 +37,7 @@ const GIFS = [
   { title: 'Heart', url: 'https://media.giphy.com/media/M90mJvfWfd5mbUuULX/giphy.gif' }
 ];
 
-export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchorRect, isOwn, style }: EmojiPickerProps) {
+export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchorRect, isOwn, showMediaTabs = true, style }: EmojiPickerProps) {
   const [tab, setTab] = useState<'emoji' | 'sticker' | 'gif'>('emoji');
   const [search, setSearch] = useState('');
   const [activeCategory, setActiveCategory] = useState(emojiCategories[0].id);
@@ -81,64 +82,98 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
     };
   }, [onClose]);
 
-  // Calculate position avoiding viewport collision
-  useLayoutEffect(() => {
-    if (!anchorRect || !containerRef.current) return;
-    
-    const pickerRect = containerRef.current.getBoundingClientRect();
-    const SAFE_MARGIN = 12;
-    const pickerWidth = pickerRect.width;
-    const preferredHeight = pickerRect.height;
-    
-    let top = 0;
-    let maxHeight = window.innerHeight - SAFE_MARGIN * 2;
-    
-    const availableHeightBelow = window.innerHeight - anchorRect.bottom - SAFE_MARGIN;
-    const availableHeightAbove = anchorRect.top - SAFE_MARGIN;
-    
-    if (preferredHeight <= availableHeightBelow) {
-      top = anchorRect.bottom + 8;
-    } else if (preferredHeight <= availableHeightAbove) {
-      top = anchorRect.top - preferredHeight - 8;
-    } else {
-      top = SAFE_MARGIN;
-    }
-    
-    if (top < SAFE_MARGIN) top = SAFE_MARGIN;
-    if (top + preferredHeight > window.innerHeight - SAFE_MARGIN) {
-      top = Math.max(SAFE_MARGIN, window.innerHeight - preferredHeight - SAFE_MARGIN);
-      maxHeight = window.innerHeight - top - SAFE_MARGIN;
-    }
-    
-    let left = 0;
-    if (isOwn) {
-      left = anchorRect.right - pickerWidth;
-    } else {
-      left = anchorRect.left;
-    }
-    
-    const chatPanel = document.querySelector('.chat-panel') as HTMLElement | null;
-    const chatRect = chatPanel
-      ? chatPanel.getBoundingClientRect()
-      : { left: 0, right: window.innerWidth, top: 0, bottom: window.innerHeight };
+  const isCoarsePointer = useMemo(
+    () => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches),
+    []
+  );
 
-    const minLeft = chatRect.left + SAFE_MARGIN;
-    const maxLeft = Math.max(minLeft, chatRect.right - pickerWidth - SAFE_MARGIN);
-    if (left > maxLeft) {
-      left = maxLeft;
-    }
-    if (left < minLeft) {
-      left = minLeft;
-    }
-    
-    setPosition({ left, top, maxHeight });
+  // Calculate position avoiding viewport collision & adapting to mobile virtual keyboards
+  useLayoutEffect(() => {
+    const updatePosition = () => {
+      if (!containerRef.current) return;
+
+      const vv = window.visualViewport;
+      const vpTop = vv ? vv.offsetTop : 0;
+      const vpLeft = vv ? vv.offsetLeft : 0;
+      const vpHeight = vv ? vv.height : window.innerHeight;
+      const vpWidth = vv ? vv.width : window.innerWidth;
+
+      const hasValidAnchor = Boolean(
+        anchorRect &&
+        (anchorRect.width > 0 || anchorRect.height > 0 || anchorRect.top > 0 || anchorRect.left > 0)
+      );
+      const effectiveAnchor = hasValidAnchor && anchorRect
+        ? anchorRect
+        : {
+            top: vpTop + vpHeight - 76,
+            bottom: vpTop + vpHeight - 76,
+            left: vpLeft + Math.max(12, vpWidth / 2 - 180),
+            right: vpLeft + Math.min(vpWidth - 12, vpWidth / 2 + 180),
+            width: 36,
+            height: 36
+          };
+
+      const pickerRect = containerRef.current.getBoundingClientRect();
+      const SAFE_MARGIN = 12;
+      const pickerWidth = pickerRect.width || Math.min(360, vpWidth - SAFE_MARGIN * 2);
+      const preferredHeight = pickerRect.height || Math.min(440, vpHeight - SAFE_MARGIN * 2);
+
+      let top = vpTop + SAFE_MARGIN;
+      const maxHeight = Math.max(220, vpHeight - SAFE_MARGIN * 2);
+      const clampedHeight = Math.min(preferredHeight, maxHeight);
+
+      const availableHeightBelow = vpTop + vpHeight - effectiveAnchor.bottom - SAFE_MARGIN;
+      const availableHeightAbove = effectiveAnchor.top - vpTop - SAFE_MARGIN;
+
+      if (clampedHeight <= availableHeightAbove && (!hasValidAnchor || effectiveAnchor.top > vpTop + vpHeight * 0.45)) {
+        top = effectiveAnchor.top - clampedHeight - 8;
+      } else if (clampedHeight <= availableHeightBelow) {
+        top = effectiveAnchor.bottom + 8;
+      } else if (availableHeightAbove >= availableHeightBelow) {
+        top = Math.max(vpTop + SAFE_MARGIN, effectiveAnchor.top - clampedHeight - 8);
+      } else {
+        top = vpTop + SAFE_MARGIN;
+      }
+
+      if (top < vpTop + SAFE_MARGIN) top = vpTop + SAFE_MARGIN;
+      if (top + clampedHeight > vpTop + vpHeight - SAFE_MARGIN) {
+        top = Math.max(vpTop + SAFE_MARGIN, vpTop + vpHeight - clampedHeight - SAFE_MARGIN);
+      }
+
+      let left = isOwn ? effectiveAnchor.right - pickerWidth : effectiveAnchor.left;
+
+      const chatPanel = document.querySelector('.chat-panel') as HTMLElement | null;
+      const chatRect = chatPanel
+        ? chatPanel.getBoundingClientRect()
+        : { left: vpLeft, right: vpLeft + vpWidth };
+
+      const minLeft = Math.max(vpLeft + SAFE_MARGIN, chatRect.left + SAFE_MARGIN);
+      const maxLeft = Math.max(minLeft, Math.min(vpLeft + vpWidth, chatRect.right) - pickerWidth - SAFE_MARGIN);
+      if (left > maxLeft) left = maxLeft;
+      if (left < minLeft) left = minLeft;
+
+      setPosition({ left, top, maxHeight });
+    };
+
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', updatePosition);
+    vv?.addEventListener('scroll', updatePosition);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      vv?.removeEventListener('resize', updatePosition);
+      vv?.removeEventListener('scroll', updatePosition);
+    };
   }, [anchorRect, isOwn]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent | TouchEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        onClose();
-      }
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (containerRef.current && containerRef.current.contains(target)) return;
+      if (target.closest?.('[data-emoji-trigger="true"]')) return;
+      onClose();
     };
     
     document.addEventListener('mousedown', handleClickOutside);
@@ -182,26 +217,31 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
       ref={containerRef}
     >
       {/* Top Tab Switcher */}
-      <div className="emoji-picker-top-tabs">
-        <button
-          className={`top-tab-btn ${tab === 'emoji' ? 'active' : ''}`}
-          onClick={() => setTab('emoji')}
-        >
-          😊 Emojis
-        </button>
-        <button
-          className={`top-tab-btn ${tab === 'sticker' ? 'active' : ''}`}
-          onClick={() => setTab('sticker')}
-        >
-          🎨 Stickers
-        </button>
-        <button
-          className={`top-tab-btn ${tab === 'gif' ? 'active' : ''}`}
-          onClick={() => setTab('gif')}
-        >
-          🎬 GIFs
-        </button>
-      </div>
+      {showMediaTabs && (
+        <div className="emoji-picker-top-tabs">
+          <button
+            type="button"
+            className={`top-tab-btn ${tab === 'emoji' ? 'active' : ''}`}
+            onClick={() => setTab('emoji')}
+          >
+            😊 Emojis
+          </button>
+          <button
+            type="button"
+            className={`top-tab-btn ${tab === 'sticker' ? 'active' : ''}`}
+            onClick={() => setTab('sticker')}
+          >
+            🎨 Stickers
+          </button>
+          <button
+            type="button"
+            className={`top-tab-btn ${tab === 'gif' ? 'active' : ''}`}
+            onClick={() => setTab('gif')}
+          >
+            🎬 GIFs
+          </button>
+        </div>
+      )}
 
       {tab === 'emoji' && (
         <>
@@ -212,7 +252,7 @@ export default function EmojiPicker({ onSelect, onSelectSticker, onClose, anchor
               placeholder="Search emoji" 
               value={search}
               onChange={e => setSearch(e.target.value)}
-              autoFocus
+              autoFocus={!isCoarsePointer}
             />
             {search && (
               <button className="search-clear-btn" onClick={() => setSearch('')} aria-label="Clear search">✕</button>

@@ -150,23 +150,75 @@ class RingtoneService {
     });
   }
 
+  private writeLocalRingtoneCache(userId: string, pref: { id: string; name: string; version?: number }) {
+    try {
+      localStorage.setItem(`wibby-ringtone-${userId}`, JSON.stringify(pref));
+    } catch {}
+  }
+
+  private readLocalRingtoneCache(userId: string): { id: string; name?: string; version?: number } | null {
+    try {
+      const raw = localStorage.getItem(`wibby-ringtone-${userId}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed.id === 'string' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
   async setUserId(userId: string) {
+    if (!this.audioElement) {
+      this.initAudioElement();
+    }
     if (this.currentUserId !== userId) {
       this.currentUserId = userId;
+      this.isAccountSynced = false;
+      this.customRingtoneName = null;
+      if (this.customBlobUrl) {
+        URL.revokeObjectURL(this.customBlobUrl);
+        this.customBlobUrl = null;
+      }
+
+      const cachedPref = this.readLocalRingtoneCache(userId);
+      if (cachedPref?.id) {
+        const found = WIBBY_RINGTONE_PRESETS.find(p => p.id === cachedPref.id);
+        this.currentPresetId = cachedPref.id;
+        this.currentPresetName = cachedPref.name || found?.name || 'Wibby Classic';
+        if (cachedPref.id === 'custom' && cachedPref.name) {
+          this.customRingtoneName = cachedPref.name;
+        }
+      } else {
+        this.currentPresetId = 'default';
+        this.currentPresetName = 'Wibby Classic';
+      }
+
+      this.updateActiveAudioSource();
+      this.notifyStateListeners();
       await this.loadLocalCustomRingtone();
     }
   }
 
-  async applyAccountPreference(r: { id?: string; name?: string } | null | undefined, token: string, userId: string) {
+  async applyAccountPreference(r: { id?: string; name?: string; version?: number } | null | undefined, token: string, userId: string) {
+    if (!this.audioElement) {
+      this.initAudioElement();
+    }
     this.currentUserId = userId;
     this.authToken = token;
 
     try {
       if (r && r.id) {
+        const found = WIBBY_RINGTONE_PRESETS.find(p => p.id === r.id);
         this.currentPresetId = r.id;
-        this.currentPresetName = r.name || 'Wibby Classic';
+        this.currentPresetName = r.name || found?.name || 'Wibby Classic';
+        this.writeLocalRingtoneCache(userId, {
+          id: this.currentPresetId,
+          name: this.currentPresetName,
+          version: r.version
+        });
 
         if (r.id === 'custom') {
+          this.customRingtoneName = r.name || this.customRingtoneName || 'Custom Ringtone';
           const cached = await getStoredCustomRingtone(userId);
           if (cached && cached.blob) {
             if (this.customBlobUrl) URL.revokeObjectURL(this.customBlobUrl);
@@ -264,35 +316,45 @@ class RingtoneService {
 
   async selectPreset(presetId: string, presetName?: string, token?: string): Promise<void> {
     const found = WIBBY_RINGTONE_PRESETS.find(p => p.id === presetId);
+    const nextName = presetName || found?.name || 'Wibby Classic';
+    const effectiveToken = token || this.authToken;
+    const version = Date.now();
+
+    if (effectiveToken) {
+      const apiUrl = getApiUrl();
+      const res = await fetch(`${apiUrl}/api/users/preferences`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${effectiveToken}`
+        },
+        body: JSON.stringify({
+          ringtone: {
+            id: presetId,
+            name: nextName,
+            version
+          }
+        })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to save ringtone preference to your account');
+      }
+      this.isAccountSynced = true;
+    }
+
     this.currentPresetId = presetId;
-    this.currentPresetName = presetName || found?.name || 'Wibby Classic';
+    this.currentPresetName = nextName;
+    if (this.currentUserId) {
+      this.writeLocalRingtoneCache(this.currentUserId, {
+        id: this.currentPresetId,
+        name: this.currentPresetName,
+        version
+      });
+    }
 
     this.updateActiveAudioSource();
     this.notifyStateListeners();
-
-    const effectiveToken = token || this.authToken;
-    if (effectiveToken) {
-      try {
-        const apiUrl = getApiUrl();
-        await fetch(`${apiUrl}/api/users/preferences`, {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${effectiveToken}`
-          },
-          body: JSON.stringify({
-            ringtone: {
-              id: this.currentPresetId,
-              name: this.currentPresetName,
-              version: Date.now()
-            }
-          })
-        });
-        this.isAccountSynced = true;
-      } catch (err) {
-        console.warn('[RINGTONE] Failed to persist ringtone preset to account:', err);
-      }
-    }
   }
 
   async saveCustomRingtone(file: File, token?: string): Promise<{ success: boolean; name: string }> {
@@ -349,39 +411,46 @@ class RingtoneService {
 
     // 3. Persist to server (MongoDB Atlas GridFS) if authenticated
     const effectiveToken = token || this.authToken;
+    let uploadedName = file.name;
+    let uploadedVersion = Date.now();
     if (effectiveToken) {
-      try {
-        const formData = new FormData();
-        formData.append('file', file);
-        const apiUrl = getApiUrl();
-        const uploadRes = await fetch(`${apiUrl}/api/users/ringtone`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${effectiveToken}` },
-          body: formData
-        });
-        if (!uploadRes.ok) {
-          const errData = await uploadRes.json().catch(() => ({}));
-          console.warn('[RINGTONE] Server upload warning:', errData.error);
-        }
-      } catch (uploadErr) {
-        console.warn('[RINGTONE] Server upload failed, persisting locally:', uploadErr);
+      const formData = new FormData();
+      formData.append('file', file);
+      const apiUrl = getApiUrl();
+      const uploadRes = await fetch(`${apiUrl}/api/users/ringtone`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${effectiveToken}` },
+        body: formData
+      });
+      if (!uploadRes.ok) {
+        const errData = await uploadRes.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to upload custom ringtone to your account');
       }
+      const uploadData = await uploadRes.json().catch(() => null);
+      if (uploadData?.ringtone?.name) uploadedName = uploadData.ringtone.name;
+      if (uploadData?.ringtone?.version) uploadedVersion = uploadData.ringtone.version;
+      this.isAccountSynced = true;
     }
 
-    // 4. Cache in IndexedDB
-    await saveStoredCustomRingtone(file, file.name, this.currentUserId);
+    // 4. Cache in IndexedDB & local preference cache
+    await saveStoredCustomRingtone(file, uploadedName, this.currentUserId);
+    this.writeLocalRingtoneCache(this.currentUserId, {
+      id: 'custom',
+      name: uploadedName,
+      version: uploadedVersion
+    });
 
     if (this.customBlobUrl) {
       URL.revokeObjectURL(this.customBlobUrl);
     }
     this.customBlobUrl = URL.createObjectURL(file);
-    this.customRingtoneName = file.name;
+    this.customRingtoneName = uploadedName;
     this.currentPresetId = 'custom';
-    this.currentPresetName = file.name;
+    this.currentPresetName = uploadedName;
 
     this.updateActiveAudioSource();
     this.notifyStateListeners();
-    return { success: true, name: file.name };
+    return { success: true, name: uploadedName };
   }
 
   async resetToDefault(token?: string): Promise<void> {
@@ -660,6 +729,10 @@ class RingtoneService {
 
   start(callId: string = 'call_incoming') {
     if (this.isPlaying && this.currentCallId === callId) return;
+    if (!this.audioElement) {
+      this.initAudioElement();
+      this.updateActiveAudioSource();
+    }
 
     this.stop();
     this.currentCallId = callId;

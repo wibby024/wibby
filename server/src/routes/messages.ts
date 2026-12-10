@@ -39,8 +39,8 @@ const pollOptionSchema = z.object({
 });
 
 const locationSchema = z.object({
-  latitude: z.number(),
-  longitude: z.number(),
+  latitude: z.number().optional(),
+  longitude: z.number().optional(),
   name: z.string().max(200).optional(),
   address: z.string().max(300).optional(),
   isLive: z.boolean().optional(),
@@ -561,7 +561,15 @@ router.post('/', messageLimiter, async (req: Request, res: Response) => {
       fileSize: validatedData.data.fileSize || null,
       thumbnailUrl: validatedData.data.thumbnailUrl || null,
       poll: validatedData.data.poll || null,
-      location: validatedData.data.location || null,
+      location: (validatedData.data.e2ee && validatedData.data.type === 'location')
+        ? (validatedData.data.location
+          ? {
+              isLive: Boolean(validatedData.data.location.isLive),
+              ...(validatedData.data.location.liveUntil ? { liveUntil: validatedData.data.location.liveUntil } : {}),
+              ...(validatedData.data.location.stoppedAt !== undefined ? { stoppedAt: validatedData.data.location.stoppedAt } : {})
+            }
+          : null)
+        : (validatedData.data.location || null),
       contact: validatedData.data.contact || null,
       sticker: validatedData.data.sticker || null,
       e2ee: validatedData.data.e2ee || null,

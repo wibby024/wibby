@@ -76,7 +76,7 @@ export default function MessageActionBar({ isOwn, onReact, onContextMenu, onEmoj
             {emoji}
           </button>
         ))}
-        <button className="action-btn plus-btn" onClick={onEmojiPicker} aria-label="Open emoji picker">＋</button>
+        <button type="button" className="action-btn plus-btn" data-emoji-trigger="true" onClick={onEmojiPicker} aria-label="Open emoji picker">＋</button>
       </div>
       <div className="action-bar-divider" />
       {onReply && (

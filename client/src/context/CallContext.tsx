@@ -603,7 +603,6 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
     }) => {
       console.log('[WIBBY CALL] Received call:recoverable:', data);
       callRecoverableReceivedRef.current = true;
-      const storedCallId = sessionStorage.getItem('wibby_active_call_id');
 
       const info: RecoverableCallInfo = {
         callId: data.callId,
@@ -615,11 +614,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
         reconnectUntil: data.reconnectUntil
       };
 
-      // If user had this exact call in current tab before refresh/drop, auto-resume
-      if (storedCallId === data.callId && callStateRef.current === 'IDLE') {
-        console.log('[WIBBY CALL] Auto-resuming recent call from tab refresh:', data.callId);
-        resumeCallWithInfo(info);
-      } else {
+      if (callStateRef.current === 'IDLE') {
         setRecoverableCall(info);
       }
     };
@@ -778,7 +773,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       setRecoverableCall(prev => (prev?.callId === data.callId ? null : prev));
       sessionStorage.removeItem('wibby_active_call_id');
       const currentCall = activeCallRef.current;
-      if (currentCall && currentCall.callId !== data.callId) return;
+      if (!currentCall || currentCall.callId !== data.callId) return;
 
       setCallState('ENDED');
       if (data.reason === 'declined') {
@@ -968,7 +963,7 @@ export function CallProvider({ children }: { children: React.ReactNode }) {
       }
       clearTimer();
       clearError();
-      ringtoneService.destroy();
+      ringtoneService.stop();
       rtcService.cleanup();
     };
   }, [clearTimer, clearError]);

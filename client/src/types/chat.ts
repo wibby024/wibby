@@ -91,6 +91,7 @@ export interface Message {
   linkPreview?: LinkPreviewData | null;
   gifUrl?: string | null;
   e2ee?: { ciphertext: string; iv: string; version: number; senderPub?: string; recipientPub?: string } | null;
+  liveLocationE2ee?: { ciphertext: string; iv: string; version: number; senderPub?: string; recipientPub?: string } | null;
 }
 
 export interface Story {

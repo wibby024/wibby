@@ -16,7 +16,7 @@ import LinkPlayerModal from './LinkPlayerModal';
 import MiniMapWidget from './MiniMapWidget';
 import { AuthenticatedImage, AuthenticatedVideo } from './AuthenticatedMedia';
 import { resolvePartnerName } from '../utils/partnerName';
-import { IconPin, IconStar, IconBan, IconLock, IconChevronsDown } from './common/Icons';
+import { IconPin, IconStar, IconBan, IconChevronsDown } from './common/Icons';
 import { e2eeService } from '../services/e2eeService';
 import type { Message, PollData } from '../types/chat';
 import './MessageArea.css';
@@ -107,7 +107,8 @@ export function normalizeMessage(raw: any): Message {
     sticker: raw.sticker || null,
     linkPreview: raw.linkPreview || null,
     gifUrl: raw.gifUrl || (type === 'gif' ? (raw.mediaUrl || null) : null),
-    e2ee: raw.e2ee || null
+    e2ee: raw.e2ee || null,
+    liveLocationE2ee: raw.liveLocationE2ee || null
   };
 }
 
@@ -656,7 +657,6 @@ const IncomingMessage = React.memo(function IncomingMessage({
               <div className="message-meta">
                 {msg.isPinned && <span className="badge-pin" title="Pinned message"><IconPin size={11} color="var(--wibby-primary)" /></span>}
                 {isStarred && <span className="badge-star" title="Starred message"><IconStar size={11} color="#FBBF24" /></span>}
-                {msg.e2ee && <span className="badge-e2ee" title="End-to-End Encrypted (AES-GCM-256)"><IconLock size={11} color="var(--wibby-primary-light, #c084fc)" /></span>}
                 <span className="message-time">{formatMessageTime(msg.createdAt)}</span>
               </div>
             </div>
@@ -749,6 +749,9 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     if (plaintext.startsWith('{') && plaintext.endsWith('}')) {
       try {
         const parsed = JSON.parse(plaintext);
+        const mergedLocation = parsed.location
+          ? { ...(msg.location || {}), ...parsed.location, isLive: parsed.location.isLive ?? msg.location?.isLive, liveUntil: parsed.location.liveUntil ?? msg.location?.liveUntil, stoppedAt: msg.location?.stoppedAt ?? parsed.location.stoppedAt }
+          : msg.location;
         return {
           ...msg,
           type: parsed.type || (parsed.sticker ? 'sticker' : msg.type),
@@ -756,7 +759,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
           gifUrl: parsed.gifUrl || msg.gifUrl,
           fileName: parsed.fileName || msg.fileName,
           poll: parsed.poll || msg.poll,
-          location: parsed.location || msg.location,
+          location: mergedLocation,
           contact: parsed.contact || msg.contact,
           sticker: parsed.sticker || msg.sticker
         };
@@ -800,7 +803,35 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
               senderPub: m.e2ee.senderPub,
               recipientPub: m.e2ee.recipientPub
             }, partnerUid);
-            return plaintext ? applyDecryptedPlaintext(m, plaintext) : m;
+            let updated = plaintext ? applyDecryptedPlaintext(m, plaintext) : m;
+            if (updated.liveLocationE2ee?.ciphertext && updated.liveLocationE2ee?.iv) {
+              const livePlain = await e2eeService.decrypt({
+                ciphertext: updated.liveLocationE2ee.ciphertext,
+                iv: updated.liveLocationE2ee.iv,
+                version: updated.liveLocationE2ee.version || 1,
+                senderPub: updated.liveLocationE2ee.senderPub,
+                recipientPub: updated.liveLocationE2ee.recipientPub
+              }, partnerUid);
+              if (livePlain) {
+                try {
+                  const liveCoords = JSON.parse(livePlain);
+                  if (typeof liveCoords.latitude === 'number' && typeof liveCoords.longitude === 'number') {
+                    updated = {
+                      ...updated,
+                      location: {
+                        ...(updated.location || {}),
+                        latitude: liveCoords.latitude,
+                        longitude: liveCoords.longitude,
+                        accuracy: liveCoords.accuracy ?? updated.location?.accuracy,
+                        speed: liveCoords.speed ?? updated.location?.speed,
+                        heading: liveCoords.heading ?? updated.location?.heading
+                      }
+                    };
+                  }
+                } catch {}
+              }
+            }
+            return updated;
           })
         ).then(decrypted => {
           if (mounted) setMessages(decrypted);
@@ -843,7 +874,35 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       }
 
       if (plaintext) {
-        return applyDecryptedPlaintext(msg, plaintext);
+        let decryptedMsg = applyDecryptedPlaintext(msg, plaintext);
+        if (decryptedMsg.liveLocationE2ee?.ciphertext && decryptedMsg.liveLocationE2ee?.iv) {
+          const livePlain = await e2eeService.decrypt({
+            ciphertext: decryptedMsg.liveLocationE2ee.ciphertext,
+            iv: decryptedMsg.liveLocationE2ee.iv,
+            version: decryptedMsg.liveLocationE2ee.version || 1,
+            senderPub: decryptedMsg.liveLocationE2ee.senderPub,
+            recipientPub: decryptedMsg.liveLocationE2ee.recipientPub
+          }, targetUid);
+          if (livePlain) {
+            try {
+              const liveCoords = JSON.parse(livePlain);
+              if (typeof liveCoords.latitude === 'number' && typeof liveCoords.longitude === 'number') {
+                decryptedMsg = {
+                  ...decryptedMsg,
+                  location: {
+                    ...(decryptedMsg.location || {}),
+                    latitude: liveCoords.latitude,
+                    longitude: liveCoords.longitude,
+                    accuracy: liveCoords.accuracy ?? decryptedMsg.location?.accuracy,
+                    speed: liveCoords.speed ?? decryptedMsg.location?.speed,
+                    heading: liveCoords.heading ?? decryptedMsg.location?.heading
+                  }
+                };
+              }
+            } catch {}
+          }
+        }
+        return decryptedMsg;
       }
     } catch (err) {
       console.warn('Failed to decrypt message:', msg._id, err);
@@ -1417,25 +1476,44 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       setMessages(prev => prev.map(m => m._id === data.messageId ? { ...m, starredBy: data.starredBy } : m));
     };
 
-    const handleLiveLocationUpdate = (data: {
+    const handleLiveLocationUpdate = async (data: {
       messageId: string;
-      latitude: number;
-      longitude: number;
+      e2ee?: { ciphertext: string; iv: string; version?: number; senderPub?: string; recipientPub?: string };
+      latitude?: number;
+      longitude?: number;
       accuracy?: number;
       speed?: number;
       heading?: number;
     }) => {
+      let coords: { latitude?: number; longitude?: number; accuracy?: number; speed?: number; heading?: number } = data;
+      if (data.e2ee && data.e2ee.ciphertext && data.e2ee.iv && partnerUid) {
+        const plain = await e2eeService.decrypt({
+          ciphertext: data.e2ee.ciphertext,
+          iv: data.e2ee.iv,
+          version: data.e2ee.version || 1,
+          senderPub: data.e2ee.senderPub,
+          recipientPub: data.e2ee.recipientPub
+        }, partnerUid);
+        if (!plain) return;
+        try {
+          coords = JSON.parse(plain);
+        } catch {
+          return;
+        }
+      }
+      if (typeof coords.latitude !== 'number' || typeof coords.longitude !== 'number') return;
+
       setMessages(prev => prev.map(m => {
         if (m._id === data.messageId || m.clientMessageId === data.messageId) {
           return {
             ...m,
             location: {
               ...m.location!,
-              latitude: data.latitude,
-              longitude: data.longitude,
-              accuracy: data.accuracy ?? m.location?.accuracy,
-              speed: data.speed ?? m.location?.speed,
-              heading: data.heading ?? m.location?.heading
+              latitude: coords.latitude!,
+              longitude: coords.longitude!,
+              accuracy: coords.accuracy ?? m.location?.accuracy,
+              speed: coords.speed ?? m.location?.speed,
+              heading: coords.heading ?? m.location?.heading
             }
           };
         }
@@ -1505,7 +1583,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
         clearTimeout(typingTimeoutRef.current);
       }
     };
-  }, [socket, conversationId, user?.uid, scrollToBottom, decryptMessage]);
+  }, [socket, conversationId, user?.uid, partnerUid, scrollToBottom, decryptMessage]);
 
   const handleMessageVisible = useCallback((msgId: string) => {
     if (socket && conversationId) {
@@ -1546,17 +1624,25 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     if (!('geolocation' in navigator)) return;
 
     const watchId = navigator.geolocation.watchPosition(
-      (pos) => {
+      async (pos) => {
+        if (!partnerUid || !e2eeService.hasSession(partnerUid)) return;
         const { latitude, longitude, accuracy, speed, heading } = pos.coords;
-        activeLiveMsgsRef.current.forEach(msg => {
-          socket.emit('location:live_update', {
-            conversationId,
-            messageId: msg._id,
+        const enc = await e2eeService.encrypt(
+          JSON.stringify({
             latitude,
             longitude,
             accuracy: Math.round(accuracy),
             speed,
             heading
+          }),
+          partnerUid
+        );
+        if (!enc) return;
+        activeLiveMsgsRef.current.forEach(msg => {
+          socket.emit('location:live_update', {
+            conversationId,
+            messageId: msg._id,
+            e2ee: { ...enc, version: 1 }
           });
         });
       },
@@ -1569,7 +1655,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
     return () => {
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [activeLiveMsgIdsKey, socket, user?.uid, conversationId]);
+  }, [activeLiveMsgIdsKey, socket, user?.uid, partnerUid, conversationId]);
 
   const handleStopLiveLocation = useCallback(async (messageId: string) => {
     try {
@@ -1842,7 +1928,14 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
         };
         if (isStructuredServerFeature) {
           if (specialData.poll) requestBody.poll = specialData.poll;
-          if (specialData.location) requestBody.location = specialData.location;
+          if (specialData.location) {
+            // Only send non-coordinate live scheduling metadata; coordinates/name/address stay strictly in E2EE ciphertext
+            requestBody.location = {
+              isLive: Boolean(specialData.location.isLive),
+              ...(specialData.location.liveUntil ? { liveUntil: specialData.location.liveUntil } : {}),
+              ...(specialData.location.stoppedAt !== undefined ? { stoppedAt: specialData.location.stoppedAt } : {})
+            };
+          }
         }
         const res = await fetch(url, {
           method: 'POST',
@@ -2671,7 +2764,6 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
                           <div className="message-meta">
                             {msg.isPinned && <span className="badge-pin" title="Pinned message"><IconPin size={11} color="var(--wibby-primary)" /></span>}
                             {isStarred && <span className="badge-star" title="Starred message"><IconStar size={11} color="#FBBF24" /></span>}
-                            {msg.e2ee && <span className="badge-e2ee" title="End-to-End Encrypted (AES-GCM-256)"><IconLock size={11} color="var(--wibby-primary-light, #c084fc)" /></span>}
                             <span className="message-time">{formatMessageTime(msg.createdAt)}</span>
                             <span className="message-status">
                               {msg.status === 'failed' ? (
@@ -2820,17 +2912,16 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       )}
 
       {emojiPicker && (
-        <div style={{ position: 'fixed', top: 0, left: 0, zIndex: 10000 }}>
-          <EmojiPicker
-            anchorRect={emojiPicker.anchorRect}
-            isOwn={emojiPicker.isOwn}
-            onSelect={(emoji) => {
-              handleReactionSubmit(emojiPicker.msgId, emoji);
-              setEmojiPicker(null);
-            }}
-            onClose={() => setEmojiPicker(null)}
-          />
-        </div>
+        <EmojiPicker
+          anchorRect={emojiPicker.anchorRect}
+          isOwn={emojiPicker.isOwn}
+          showMediaTabs={false}
+          onSelect={(emoji) => {
+            handleReactionSubmit(emojiPicker.msgId, emoji);
+            setEmojiPicker(null);
+          }}
+          onClose={() => setEmojiPicker(null)}
+        />
       )}
 
       {/* Image Lightbox Viewer */}

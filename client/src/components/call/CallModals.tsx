@@ -23,17 +23,17 @@ export default function CallModals({ partner }: CallModalsProps = {}) {
 
   return (
     <ErrorBoundary fallback={<div className="call-error-toast">Call interface error. Call in progress.</div>}>
-      {/* Persistent Call Recovery Banner (Level 1 & Level 2 Rehydration) */}
+      {/* Persistent Active Call Prompt (Reconnect / Decline) */}
       {recoverableCall && callState === 'IDLE' && (
         <div className="call-recovery-banner" role="alert">
           <div className="call-recovery-info">
             <span className="call-recovery-pulse-dot" />
             <div className="call-recovery-text">
               <span className="call-recovery-title">
-                Ongoing {recoverableCall.callType} call with <strong>{recoverableCall.partnerName}</strong>
+                Active {recoverableCall.callType} call with <strong>{recoverableCall.partnerName}</strong>
               </span>
               <span className="call-recovery-subtitle">
-                Connection lost • Call is waiting in recovery grace window
+                Ongoing call detected • Reconnect to rejoin or decline to end
               </span>
             </div>
           </div>
@@ -43,14 +43,14 @@ export default function CallModals({ partner }: CallModalsProps = {}) {
               className="call-recovery-btn resume"
               onClick={resumeRecoverableCall}
             >
-              Resume Call
+              Reconnect
             </button>
             <button
               type="button"
               className="call-recovery-btn dismiss"
               onClick={dismissRecoverableCall}
             >
-              Dismiss
+              Decline
             </button>
           </div>
         </div>

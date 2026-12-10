@@ -162,25 +162,27 @@ function WibbyAppWrapper() {
     } catch {}
   }, [user?.uid]);
 
-  // Initialize notification and ringtone service with account sync
+  // Initialize notification and ringtone service with account sync (retries safely across cold starts)
   useEffect(() => {
-    if (user) {
-      notificationService.init();
-      ringtoneService.setUserId(user.uid);
+    if (!user) return;
+    let cancelled = false;
+    notificationService.init();
+    ringtoneService.setUserId(user.uid);
 
-      // Non-blocking single preferences sync (shared between theme and ringtone service)
-      (async () => {
+    const syncPreferencesWithRetry = async () => {
+      const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (cancelled) return;
         try {
           const token = await user.getIdToken();
-          const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
-
           const prefRes = await fetch(`${apiUrl}/api/users/preferences`, {
             headers: { Authorization: `Bearer ${token}` }
           });
           if (prefRes.ok) {
             const prefData = await prefRes.json();
             const prefs = prefData?.preferences;
-            if (prefs) {
+            if (prefs && !cancelled) {
               if (prefs.themeMode && (prefs.themeMode === 'light' || prefs.themeMode === 'dark')) {
                 setTheme(prefs.themeMode);
               }
@@ -189,12 +191,23 @@ function WibbyAppWrapper() {
               }
               await ringtoneService.applyAccountPreference(prefs.ringtone, token, user.uid);
             }
+            return;
           }
         } catch (syncErr) {
-          console.warn('[WIBBY PREFERENCES] Sync error:', syncErr);
+          if (attempt === maxAttempts) {
+            console.warn('[WIBBY PREFERENCES] Sync error after retries:', syncErr);
+          }
         }
-      })();
-    }
+        if (attempt < maxAttempts) {
+          await new Promise(resolve => setTimeout(resolve, attempt * 1500));
+        }
+      }
+    };
+
+    syncPreferencesWithRetry();
+    return () => {
+      cancelled = true;
+    };
   }, [user]);
 
   // Listen for real-time mini-game invitations

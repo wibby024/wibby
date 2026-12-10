@@ -571,8 +571,15 @@ export function registerCallHandlers(
         const now = new Date();
         const dbCall = await db.collection('calls').findOne({
           $or: [{ callerId: uid }, { calleeId: uid }],
-          status: 'reconnecting',
-          reconnectUntil: { $gt: now }
+          status: { $in: ['reconnecting', 'connected'] },
+          $and: [
+            {
+              $or: [
+                { status: 'connected' },
+                { reconnectUntil: { $gt: now } }
+              ]
+            }
+          ]
         });
 
         if (dbCall) {
@@ -586,8 +593,8 @@ export function registerCallHandlers(
             calleeSessionId: dbCall.calleeSessionId || '',
             startedAt: dbCall.startedAt,
             connectedAt: dbCall.connectedAt,
-            status: 'reconnecting',
-            reconnectUntil: dbCall.reconnectUntil
+            status: dbCall.status === 'connected' ? 'connected' : 'reconnecting',
+            reconnectUntil: dbCall.reconnectUntil || new Date(Date.now() + CALL_RECONNECT_GRACE_PERIOD_MS)
           };
           activeCalls.set(dbCall.callId, recoverableSession);
           userActiveCall.set(dbCall.callerId, dbCall.callId);
@@ -595,16 +602,28 @@ export function registerCallHandlers(
         }
       }
 
-      if (recoverableSession && recoverableSession.status === 'reconnecting') {
+      if (recoverableSession) {
         const now = new Date();
-        if (recoverableSession.reconnectUntil && recoverableSession.reconnectUntil > now) {
+        const isReconnectingValid =
+          recoverableSession.status === 'reconnecting' &&
+          recoverableSession.reconnectUntil &&
+          recoverableSession.reconnectUntil > now;
+        const userBoundSocketId =
+          recoverableSession.callerId === uid ? recoverableSession.callerSocketId : recoverableSession.calleeSocketId;
+        const isDetachedConnected =
+          recoverableSession.status === 'connected' && userBoundSocketId !== socket.id;
+
+        if (isReconnectingValid || isDetachedConnected) {
           const partnerId = recoverableSession.callerId === uid ? recoverableSession.calleeId : recoverableSession.callerId;
           const db = getDb();
-          const partnerUser = await db.collection('users').findOne({ firebaseUid: partnerId });
+          const partnerUser = await db.collection('users').findOne(
+            { firebaseUid: partnerId },
+            { projection: { displayName: 1, display_name: 1, username: 1, avatarUrl: 1, avatar: 1 } }
+          );
           const partnerName = resolveUserCallName(partnerUser, partnerId);
           const partnerAvatar = partnerUser?.avatarUrl || partnerUser?.avatar || null;
 
-          console.log(`[WIBBY CALL] Found recoverable call for user ${uid}: ${recoverableSession.callId}`);
+          console.log(`[WIBBY CALL] Found active/recoverable call for user ${uid}: ${recoverableSession.callId} (status=${recoverableSession.status})`);
           socket.emit('call:recoverable', {
             callId: recoverableSession.callId,
             conversationId: recoverableSession.conversationId,
@@ -618,7 +637,7 @@ export function registerCallHandlers(
               name: partnerName,
               avatar: partnerAvatar
             },
-            reconnectUntil: recoverableSession.reconnectUntil
+            reconnectUntil: recoverableSession.reconnectUntil || new Date(Date.now() + CALL_RECONNECT_GRACE_PERIOD_MS)
           });
         }
       }
@@ -764,7 +783,14 @@ export function registerCallHandlers(
           const dbCall = await db.collection('calls').findOne({
             callId: data.callId,
             $or: [{ callerId: uid }, { calleeId: uid }],
-            reconnectUntil: { $gt: now }
+            $and: [
+              {
+                $or: [
+                  { status: 'connected' },
+                  { reconnectUntil: { $gt: now } }
+                ]
+              }
+            ]
           });
 
           if (dbCall) {
@@ -976,6 +1002,40 @@ export function registerCallHandlers(
         status: 'reconnecting',
         message: 'Connection lost'
       });
+
+      // If the disconnecting user already has a newer socket (e.g. fast page reload), surface recovery prompt on it
+      if (hasOtherSockets && sockets) {
+        try {
+          const db = getDb();
+          const partnerUser = await db.collection('users').findOne(
+            { firebaseUid: targetId },
+            { projection: { displayName: 1, display_name: 1, username: 1, avatarUrl: 1, avatar: 1 } }
+          );
+          const partnerName = resolveUserCallName(partnerUser, targetId);
+          const partnerAvatar = partnerUser?.avatarUrl || partnerUser?.avatar || null;
+          sockets.forEach((otherSocketId) => {
+            if (otherSocketId !== socket.id) {
+              io.to(otherSocketId).emit('call:recoverable', {
+                callId: session.callId,
+                conversationId: session.conversationId,
+                callType: session.callType,
+                callerId: session.callerId,
+                calleeId: session.calleeId,
+                startedAt: session.startedAt,
+                connectedAt: session.connectedAt,
+                partner: {
+                  id: targetId,
+                  name: partnerName,
+                  avatar: partnerAvatar
+                },
+                reconnectUntil
+              });
+            }
+          });
+        } catch (err) {
+          console.warn('[WIBBY CALL] Error notifying other sockets of recoverable call:', err);
+        }
+      }
 
       // Clear any existing recovery timer
       if (session.recoveryTimeout) {

@@ -521,7 +521,9 @@ export default function MessageComposer({
 
           {/* Emoji */}
           <button 
+            type="button"
             ref={emojiButtonRef}
+            data-emoji-trigger="true"
             className={`composer-btn composer-emoji ${showEmojiPicker ? 'active' : ''}`}
             onClick={toggleEmojiPicker}
             aria-label="Add emoji"
