@@ -54,15 +54,22 @@ export default function GifPickerModal({
   const [caption, setCaption] = useState('');
 
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Fetch GIFs from backend
+  // Fetch GIFs from backend (cancels in-flight stale requests)
   const fetchGifs = useCallback(async (searchQuery: string, cat: string) => {
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     setLoading(true);
     setError(null);
     try {
       const user = auth.currentUser;
       const token = user ? await user.getIdToken() : '';
+      if (controller.signal.aborted) return;
+
       const baseUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
       let endpoint = '';
@@ -75,7 +82,8 @@ export default function GifPickerModal({
       const res = await fetch(endpoint, {
         headers: {
           'Authorization': `Bearer ${token}`
-        }
+        },
+        signal: controller.signal
       });
 
       if (!res.ok) {
@@ -83,6 +91,8 @@ export default function GifPickerModal({
       }
 
       const data = await res.json();
+      if (controller.signal.aborted) return;
+
       if (Array.isArray(data.results)) {
         setGifs(data.results);
       } else {
@@ -92,21 +102,37 @@ export default function GifPickerModal({
         setCategories(data.categories);
       }
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       console.error('[WIBBY GIF] Fetch error:', err);
       setError('Could not load GIFs. Check connection.');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, []);
 
-  // Initial load
+  // Initial load & cleanup on close/unmount
   useEffect(() => {
     if (isOpen) {
       fetchGifs('', activeCategory);
-      setTimeout(() => {
+      const focusTimer = setTimeout(() => {
         searchInputRef.current?.focus();
       }, 100);
+      return () => {
+        clearTimeout(focusTimer);
+        if (searchDebounceRef.current) {
+          clearTimeout(searchDebounceRef.current);
+          searchDebounceRef.current = null;
+        }
+        fetchAbortRef.current?.abort();
+      };
     } else {
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+      fetchAbortRef.current?.abort();
       setPreviewGif(null);
       setCaption('');
       setQuery('');

@@ -221,9 +221,9 @@ router.put('/profile', requireAuth, async (req: Request, res: Response) => {
         updateFields.avatarUrl = null;
       } else if (parsed.avatarType === 'photo') {
         const existing = await db.collection('users').findOne(
-      { firebaseUid: user.uid },
-      { projection: { privacy: 1 } }
-    );
+          { firebaseUid: user.uid },
+          { projection: { customAvatarUrl: 1 } }
+        );
         if (existing?.customAvatarUrl) {
           updateFields.avatarUrl = existing.customAvatarUrl;
         }
@@ -522,7 +522,9 @@ router.delete('/account', requireAuth, async (req: Request, res: Response) => {
 
 const resolveLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: process.env.NODE_ENV === 'production' ? 50 : 200,
+  max: process.env.NODE_ENV === 'production' ? 15 : 60,
+  standardHeaders: true,
+  legacyHeaders: false,
   message: { error: 'Too many lookup attempts, please try again later' }
 });
 

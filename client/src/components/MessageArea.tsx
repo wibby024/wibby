@@ -1735,26 +1735,41 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
   }, [activeLiveMsgIdsKey, socket, user?.uid, partnerUid, conversationId]);
 
   const handleStopLiveLocation = useCallback(async (messageId: string) => {
+    const previousMsg = messageMap.get(messageId);
+    const previousStoppedAt = previousMsg?.location?.stoppedAt;
+    const optimisticStoppedAt = new Date().toISOString();
+
+    setMessages(prev => prev.map(m =>
+      m._id === messageId && m.location
+        ? { ...m, location: { ...m.location, stoppedAt: optimisticStoppedAt } }
+        : m
+    ));
+
     try {
-      if (socket) {
-        socket.emit('location:live_stop', { conversationId, messageId });
-      }
       const token = await user?.getIdToken();
       const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3000';
-      await fetch(`${apiUrl}/api/conversations/${conversationId}/messages/${messageId}/stop-live`, {
+      const res = await fetch(`${apiUrl}/api/conversations/${conversationId}/messages/${messageId}/stop-live`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${token}`
         }
       });
-      // Local optimistic update
-      setMessages(prev => prev.map(m => 
-        m._id === messageId ? { ...m, location: { ...m.location!, stoppedAt: new Date().toISOString() } } : m
-      ));
+      if (!res.ok) {
+        throw new Error(`Failed to stop live location (${res.status})`);
+      }
+      if (socket) {
+        socket.emit('location:live_stop', { conversationId, messageId });
+      }
     } catch (err) {
       console.error('Failed to stop live location:', err);
+      setMessages(prev => prev.map(m =>
+        m._id === messageId && m.location
+          ? { ...m, location: { ...m.location, stoppedAt: previousStoppedAt } }
+          : m
+      ));
+      showToast('Could not stop live location. Please try again.');
     }
-  }, [socket, user, conversationId]);
+  }, [socket, user, conversationId, messageMap, showToast]);
 
   const handleTyping = useCallback((isTyping: boolean) => {
     if (socket && conversationId) {
@@ -2372,6 +2387,9 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
       reactionE2ee = { ...enc, version: 1 };
     }
 
+    // Snapshot prior reactions for automatic rollback if the server rejects the update
+    const previousReactions = currentMsg?.reactions ? [...currentMsg.reactions] : [];
+
     // Optimistic UI update
     setMessages(prev => prev.map(m => {
       if (m._id === msgId) {
@@ -2388,7 +2406,7 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
 
     try {
       const token = await user.getIdToken();
-      await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/conversations/${conversationId}/messages/${msgId}/reactions`, {
+      const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/conversations/${conversationId}/messages/${msgId}/reactions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2400,8 +2418,15 @@ export default function MessageArea({ conversationId, partner, onOpenGame, jumpT
             : { emoji: null }
         )
       });
+      if (!res.ok) {
+        throw new Error(`Reaction failed (${res.status})`);
+      }
     } catch (err) {
       console.error('Reaction error:', err);
+      setMessages(prev => prev.map(m =>
+        m._id === msgId ? { ...m, reactions: previousReactions } : m
+      ));
+      showToast('Could not update reaction. Please try again.');
     }
   };
 

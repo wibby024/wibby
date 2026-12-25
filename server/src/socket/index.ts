@@ -6,6 +6,7 @@ import { ObjectId } from 'mongodb';
 import { registerCallHandlers } from './callHandler.js';
 import { registerTogetherHandlers } from './togetherHandler.js';
 import { registerGameHandlers } from './gameHandler.js';
+import { verifyConversationMember } from './authz.js';
 
 // Singleton io instance for use elsewhere if needed
 let ioInstance: SocketIOServer | null = null;
@@ -209,18 +210,8 @@ export function initializeSocket(httpServer: HttpServer) {
 
     socket.on('join_conversation', async (conversationId: string) => {
       try {
-        const db = getDb();
-        const conversation = await db.collection('conversations').findOne(
-          { _id: new ObjectId(conversationId) },
-          { projection: { _id: 1, members: 1 } }
-        );
-
+        const conversation = await verifyConversationMember(conversationId, socket.data.uid);
         if (!conversation) {
-          return socket.emit('error', { message: 'Conversation not found' });
-        }
-
-        // Verify the authenticated user is a member of this conversation
-        if (!conversation.members.includes(socket.data.uid)) {
           return socket.emit('error', { message: 'Not authorized for this conversation' });
         }
 
@@ -317,13 +308,8 @@ export function initializeSocket(httpServer: HttpServer) {
     socket.on('typing:start', async (data: { conversationId: string }) => {
       try {
         if (!data?.conversationId) return;
-        
-        const db = getDb();
-        const conversation = await db.collection('conversations').findOne(
-          { _id: new ObjectId(data.conversationId) },
-          { projection: { _id: 1, members: 1 } }
-        );
-        if (!conversation || !conversation.members.includes(uid)) return;
+        const conversation = await verifyConversationMember(data.conversationId, uid);
+        if (!conversation) return;
 
         activeTypingConversations.add(data.conversationId);
         socket.to(`conversation:${data.conversationId}`).emit('typing:start', {
@@ -361,7 +347,17 @@ export function initializeSocket(httpServer: HttpServer) {
       heading?: number;
     }) => {
       try {
-        if (!data?.conversationId || !data?.messageId) return;
+        if (!data?.conversationId || !data?.messageId || !ObjectId.isValid(data.messageId)) return;
+        const conversation = await verifyConversationMember(data.conversationId, uid);
+        if (!conversation) return;
+
+        const db = getDb();
+        const targetMsg = await db.collection('messages').findOne(
+          { _id: new ObjectId(data.messageId), conversationId: new ObjectId(data.conversationId) },
+          { projection: { senderId: 1 } }
+        );
+        if (!targetMsg || targetMsg.senderId !== uid) return;
+
         const updatedAt = new Date().toISOString();
 
         if (data.e2ee && data.e2ee.ciphertext && data.e2ee.iv) {
@@ -372,9 +368,8 @@ export function initializeSocket(httpServer: HttpServer) {
             updatedAt
           });
 
-          const db = getDb();
           db.collection('messages').updateOne(
-            { _id: new ObjectId(data.messageId), conversationId: new ObjectId(data.conversationId) },
+            { _id: new ObjectId(data.messageId), conversationId: new ObjectId(data.conversationId), senderId: uid },
             {
               $set: {
                 liveLocationE2ee: data.e2ee
@@ -398,9 +393,8 @@ export function initializeSocket(httpServer: HttpServer) {
           updatedAt
         });
 
-        const db = getDb();
         db.collection('messages').updateOne(
-          { _id: new ObjectId(data.messageId) },
+          { _id: new ObjectId(data.messageId), conversationId: new ObjectId(data.conversationId), senderId: uid },
           {
             $set: {
               'location.latitude': data.latitude,
@@ -419,7 +413,17 @@ export function initializeSocket(httpServer: HttpServer) {
     // Handle Live Location stop
     socket.on('location:live_stop', async (data: { conversationId: string; messageId: string }) => {
       try {
-        if (!data?.conversationId || !data?.messageId) return;
+        if (!data?.conversationId || !data?.messageId || !ObjectId.isValid(data.messageId)) return;
+        const conversation = await verifyConversationMember(data.conversationId, uid);
+        if (!conversation) return;
+
+        const db = getDb();
+        const targetMsg = await db.collection('messages').findOne(
+          { _id: new ObjectId(data.messageId), conversationId: new ObjectId(data.conversationId) },
+          { projection: { senderId: 1 } }
+        );
+        if (!targetMsg || targetMsg.senderId !== uid) return;
+
         const stoppedAt = new Date().toISOString();
 
         io.to(`conversation:${data.conversationId}`).emit('location:live_stop', {
@@ -428,9 +432,8 @@ export function initializeSocket(httpServer: HttpServer) {
           stoppedAt
         });
 
-        const db = getDb();
         db.collection('messages').updateOne(
-          { _id: new ObjectId(data.messageId) },
+          { _id: new ObjectId(data.messageId), conversationId: new ObjectId(data.conversationId), senderId: uid },
           { $set: { 'location.stoppedAt': stoppedAt } }
         ).catch(e => console.error('Error stopping live location in db:', e));
       } catch (err) {

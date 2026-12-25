@@ -3,12 +3,21 @@ import { getDb } from '../lib/mongodb.js';
 
 const router = Router();
 
-router.get('/', async (req: Request, res: Response) => {
+// Liveness probe: confirms the Node process is responsive
+export const livenessHandler = (_req: Request, res: Response) => {
+  res.json({
+    status: 'ok',
+    service: 'wibby-api',
+    timestamp: new Date().toISOString()
+  });
+};
+
+// Readiness probe: confirms downstream dependencies (MongoDB) are reachable
+export const readinessHandler = async (_req: Request, res: Response) => {
   try {
     const db = getDb();
-    // Quick ping to check MongoDB connection
-    await db.command({ ping: 1 });
-    
+    await db.command({ ping: 1 }, { timeoutMS: 3000 });
+
     res.json({
       status: 'ok',
       services: {
@@ -28,6 +37,8 @@ router.get('/', async (req: Request, res: Response) => {
       timestamp: new Date().toISOString()
     });
   }
-});
+};
+
+router.get('/', readinessHandler);
 
 export default router;

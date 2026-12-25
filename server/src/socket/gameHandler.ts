@@ -1,6 +1,5 @@
 import { Server as SocketIOServer, Socket } from 'socket.io';
-import { ObjectId } from 'mongodb';
-import { getDb } from '../lib/mongodb.js';
+import { verifyConversationMember } from './authz.js';
 import crypto from 'crypto';
 import {
   GameType,
@@ -67,11 +66,8 @@ export function registerGameHandlers(
     try {
       if (!data?.conversationId || !data?.gameType) return;
 
-      const db = getDb();
-      const conversation = await db.collection('conversations').findOne({
-        _id: new ObjectId(data.conversationId)
-      });
-      if (!conversation || !conversation.members.includes(uid)) return;
+      const conversation = await verifyConversationMember(data.conversationId, uid);
+      if (!conversation) return;
 
       const partnerUid = conversation.members.find((m: string) => m !== uid);
       if (!partnerUid) return;
@@ -130,11 +126,12 @@ export function registerGameHandlers(
   });
 
   // 2. Accept Invitation
-  socket.on('game:accept', (data: { conversationId: string; gameId: string }) => {
+  socket.on('game:accept', async (data: { conversationId: string; gameId: string }) => {
     try {
       if (!data?.conversationId) return;
       const game = activeGames.get(data.conversationId);
-      if (!game || game.gameId !== data.gameId) return;
+      if (!game || game.gameId !== data.gameId || !game.playerOrder.includes(uid)) return;
+      if (!(await verifyConversationMember(data.conversationId, uid))) return;
 
       game.status = 'in_progress';
       game.updatedAt = new Date().toISOString();
@@ -145,11 +142,12 @@ export function registerGameHandlers(
   });
 
   // 3. Decline Invitation
-  socket.on('game:decline', (data: { conversationId: string; gameId: string }) => {
+  socket.on('game:decline', async (data: { conversationId: string; gameId: string }) => {
     try {
       if (!data?.conversationId) return;
       const game = activeGames.get(data.conversationId);
-      if (!game || game.gameId !== data.gameId) return;
+      if (!game || game.gameId !== data.gameId || !game.playerOrder.includes(uid)) return;
+      if (!(await verifyConversationMember(data.conversationId, uid))) return;
 
       game.status = 'declined';
       game.updatedAt = new Date().toISOString();
@@ -161,11 +159,12 @@ export function registerGameHandlers(
   });
 
   // 4. Game Move
-  socket.on('game:move', (data: { conversationId: string; gameId: string; move: any }) => {
+  socket.on('game:move', async (data: { conversationId: string; gameId: string; move: any }) => {
     try {
       if (!data?.conversationId) return;
       const game = activeGames.get(data.conversationId);
-      if (!game || game.gameId !== data.gameId || game.status !== 'in_progress') return;
+      if (!game || game.gameId !== data.gameId || game.status !== 'in_progress' || !game.playerOrder.includes(uid)) return;
+      if (!(await verifyConversationMember(data.conversationId, uid))) return;
 
       const partnerUid = game.playerOrder.find(id => id !== uid) || uid;
       const isHost = game.playerOrder[0] === uid;
@@ -762,11 +761,12 @@ export function registerGameHandlers(
   });
 
   // 5. Play Again / Reset
-  socket.on('game:reset', (data: { conversationId: string; gameId: string }) => {
+  socket.on('game:reset', async (data: { conversationId: string; gameId: string }) => {
     try {
       if (!data?.conversationId) return;
       const game = activeGames.get(data.conversationId);
-      if (!game) return;
+      if (!game || !game.playerOrder.includes(uid)) return;
+      if (!(await verifyConversationMember(data.conversationId, uid))) return;
 
       const p1 = game.playerOrder[0];
       const p2 = game.playerOrder[1];
@@ -788,11 +788,12 @@ export function registerGameHandlers(
   });
 
   // 6. Request current game state
-  socket.on('game:get-state', (data: { conversationId: string }) => {
+  socket.on('game:get-state', async (data: { conversationId: string }) => {
     try {
       if (!data?.conversationId) return;
+      if (!(await verifyConversationMember(data.conversationId, uid))) return;
       const game = activeGames.get(data.conversationId);
-      if (game) {
+      if (game && game.playerOrder.includes(uid)) {
         socket.emit('game:state', game);
       }
     } catch (err) {
@@ -801,9 +802,12 @@ export function registerGameHandlers(
   });
 
   // 7. Close / End game
-  socket.on('game:close', (data: { conversationId: string; gameId?: string }) => {
+  socket.on('game:close', async (data: { conversationId: string; gameId?: string }) => {
     try {
       if (!data?.conversationId) return;
+      const game = activeGames.get(data.conversationId);
+      if (game && !game.playerOrder.includes(uid)) return;
+      if (!(await verifyConversationMember(data.conversationId, uid))) return;
       activeGames.delete(data.conversationId);
       io.to(`conversation:${data.conversationId}`).emit('game:ended', {
         conversationId: data.conversationId

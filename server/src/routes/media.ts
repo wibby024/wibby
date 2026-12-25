@@ -217,12 +217,21 @@ router.post('/', upload.single('file'), async (req: Request, res: Response) => {
     let result;
     try {
       result = await db.collection('messages').insertOne(messageDoc);
-    } catch (dbErr) {
+    } catch (dbErr: any) {
       // Clean up uploaded file if DB insertion fails to prevent orphaned storage objects
       if (uploadedKey) {
         await storage.delete(uploadedKey).catch(cleanupErr => {
           console.error('Failed to cleanup orphaned storage file:', cleanupErr);
         });
+      }
+      if (dbErr?.code === 11000 && clientMessageId) {
+        const existingMsg = await db.collection('messages').findOne({
+          senderId: user.uid,
+          clientMessageId
+        });
+        if (existingMsg) {
+          return res.status(200).json({ message: serializeMessage(existingMsg) });
+        }
       }
       throw dbErr;
     }
@@ -415,9 +424,10 @@ router.get('/gallery', async (req: Request, res: Response) => {
     }
 
     if (search) {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       query.$or = [
-        { fileName: { $regex: search, $options: 'i' } },
-        { text: { $regex: search, $options: 'i' } }
+        { fileName: { $regex: escapedSearch, $options: 'i' } },
+        { text: { $regex: escapedSearch, $options: 'i' } }
       ];
     }
 

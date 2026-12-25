@@ -26,29 +26,40 @@ export default function ChatSearchModal({
   useEffect(() => {
     if (!isOpen || !conversationId || !user) return;
 
+    const controller = new AbortController();
     const delayDebounce = setTimeout(async () => {
       setLoading(true);
       try {
         const token = await user.getIdToken();
+        if (controller.signal.aborted) return;
+
         let url = `${import.meta.env.VITE_API_URL || 'http://localhost:3000'}/api/conversations/${conversationId}/messages/search?`;
         if (query.trim()) url += `q=${encodeURIComponent(query.trim())}&`;
         url += `type=${filterType}&`;
 
         const res = await fetch(url, {
-          headers: { 'Authorization': `Bearer ${token}` }
+          headers: { 'Authorization': `Bearer ${token}` },
+          signal: controller.signal
         });
-        if (res.ok) {
+        if (res.ok && !controller.signal.aborted) {
           const data = await res.json();
           setResults(data.messages || []);
         }
-      } catch (err) {
-        console.error('Search error:', err);
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.error('Search error:', err);
+        }
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     }, 250);
 
-    return () => clearTimeout(delayDebounce);
+    return () => {
+      clearTimeout(delayDebounce);
+      controller.abort();
+    };
   }, [isOpen, query, filterType, conversationId, user]);
 
 

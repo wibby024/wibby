@@ -19,7 +19,9 @@ export async function connectToDatabase(): Promise<{ client: MongoClient; db: Db
       maxPoolSize: 10,
       minPoolSize: 1,
       maxIdleTimeMS: 60000,
-      serverSelectionTimeoutMS: 10000
+      serverSelectionTimeoutMS: 10000,
+      connectTimeoutMS: 5000,
+      socketTimeoutMS: 30000
     });
     await client.connect();
     db = client.db(dbName);
@@ -36,7 +38,7 @@ export async function connectToDatabase(): Promise<{ client: MongoClient; db: Db
       // Pairing Codes collection
       db.collection('pairingCodes').createIndex({ code: 1 }, { unique: true }),
       db.collection('pairingCodes').createIndex({ expiresAt: 1 }),
-      db.collection('pairingCodes').createIndex({ creatorUid: 1 }),
+      db.collection('pairingCodes').createIndex({ creatorId: 1 }),
 
       // Conversations collection
       db.collection('conversations').createIndex({ members: 1 }),
@@ -53,7 +55,10 @@ export async function connectToDatabase(): Promise<{ client: MongoClient; db: Db
       db.collection('messages').createIndex({ senderId: 1 }),
       db.collection('messages').createIndex({ conversationId: 1, isPinned: 1 }),
       db.collection('messages').createIndex({ conversationId: 1, isStarred: 1 }),
-      db.collection('messages').createIndex({ clientMessageId: 1 }, { sparse: true }),
+      db.collection('messages').createIndex(
+        { senderId: 1, clientMessageId: 1 },
+        { unique: true, partialFilterExpression: { clientMessageId: { $type: 'string' } } }
+      ),
 
       // Calls collection (Audio & Video Reliability)
       db.collection('calls').createIndex({ callId: 1 }, { unique: true }),
@@ -95,4 +100,12 @@ export function getClient(): MongoClient {
     throw new Error('Database not initialized. Call connectToDatabase first.');
   }
   return client;
+}
+
+export async function closeDatabase(): Promise<void> {
+  if (client) {
+    await client.close();
+    client = null;
+    db = null;
+  }
 }

@@ -61,7 +61,7 @@ app.use(
   })
 );
 
-import healthRoutes from "./routes/health.js";
+import healthRoutes, { livenessHandler, readinessHandler } from "./routes/health.js";
 import usersRoutes from "./routes/users.js";
 import pairingRoutes from "./routes/pairing.js";
 import messagesRouter from "./routes/messages.js";
@@ -71,6 +71,8 @@ import storageRouter from "./routes/adminStorage.js";
 import gifsRouter from "./routes/gifs.js";
 
 app.use("/health", healthRoutes);
+app.get("/healthz", livenessHandler);
+app.get("/readyz", readinessHandler);
 app.use("/api/users", usersRoutes);
 app.use("/api/pairing", pairingRoutes);
 app.use("/api/storage", storageRouter);

@@ -1,7 +1,11 @@
 import { Router, Request, Response } from 'express';
+import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import { getStorageAudit, runSafeTemporaryCleanup } from '../services/storageMonitor.js';
 
 const router = Router();
+
+// Default deny: all storage admin routes require authentication + admin allowlist/claim
+router.use(requireAuth, requireAdmin);
 
 // GET storage status and audit breakdown
 router.get('/status', async (_req: Request, res: Response) => {

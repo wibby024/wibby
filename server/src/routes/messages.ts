@@ -585,7 +585,21 @@ router.post('/', messageLimiter, async (req: Request, res: Response) => {
       seenAt: null
     };
 
-    const result = await db.collection('messages').insertOne(messageDoc);
+    let result;
+    try {
+      result = await db.collection('messages').insertOne(messageDoc);
+    } catch (dbErr: any) {
+      if (dbErr?.code === 11000 && validatedData.data.clientMessageId) {
+        const existingMsg = await db.collection('messages').findOne({
+          clientMessageId: validatedData.data.clientMessageId,
+          senderId: user.uid
+        });
+        if (existingMsg) {
+          return res.status(200).json({ message: serializeMessage(existingMsg) });
+        }
+      }
+      throw dbErr;
+    }
     
     const serializedMessage = serializeMessage({
       ...messageDoc,
